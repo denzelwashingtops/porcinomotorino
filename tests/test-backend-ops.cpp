@@ -12510,7 +12510,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // expert-grouped GCN v4 GEMM (prefill: >= 12 tokens per expert on average): q4_K / q5_K / q6_K, broadcast (gate/up)
     // and per-slot (down) activations, ragged token counts, a row count that is not a multiple of the 64-row tile
     for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS,
-                        GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_K, GGML_TYPE_IQ3_S}) {
+                        GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_K, GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S}) {
         for (int64_t nt : {77, 256}) {
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 32, 8, true,  320, nt, 1024));
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 32, 8, false, 1024, nt, 512));
@@ -12524,10 +12524,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS,  GGML_TYPE_F32, 288, 8, false, 4096, nt, 512));
         test_cases.emplace_back(new test_moe_glu_pair(GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, 4096, 512, 4096, nt));
     }
-    // Qwen3.8-Flash-Next IQ3_S MoE prefill (ubatch 320): iq3_s gate/up at a 2-way -sm tensor slice, plain and the fused
-    // gate/up pair with the iq4_nl down
-    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 64, 10, true, 320, 320, 2560));
-    test_cases.emplace_back(new test_moe_glu_pair(GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, 2560, 320, 2560, 320, 64, 10));
+    // Qwen3.8-Flash-Next IQ3_S MoE prefill (ubatch 320): iq3_s / iq2_s gate/up at a 2-way -sm tensor slice, plain and the
+    // fused gate/up pair with the iq4_nl down
+    for (ggml_type t : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S}) {
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 10, true, 320, 320, 2560));
+        test_cases.emplace_back(new test_moe_glu_pair(t, GGML_TYPE_IQ4_NL, 2560, 320, 2560, 320, 64, 10));
+    }
     // GLM-5-Next MoE gate/up + SWIGLU_CLAMP on the GCN row-lane pair: decode / verify / prefill-sized batches, the TP4
     // expert slice (512 rows) and the full 2048
     for (int64_t m_batch : {1, 2, 4, 64}) {
