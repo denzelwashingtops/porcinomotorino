@@ -1386,6 +1386,8 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
     constexpr bool IS_IQ3S   = T == GGML_TYPE_IQ3_S;
     // iq2_s (the same model's IQ2_S experts): as iq2_xs with 10-bit grid indices (qh) and one stored sign bit per value
     constexpr bool IS_IQ2S   = T == GGML_TYPE_IQ2_S;
+    // iq4_nl (the same model's expert down): 32-value blocks as q8_0, values as iq4_xs; K may end on half a super-block
+    constexpr bool IS_IQ4NL  = T == GGML_TYPE_IQ4_NL;
     constexpr bool TWO_SC  = T == GGML_TYPE_Q6_K || T == GGML_TYPE_Q3_K || IS_IQ2XS || IS_IQ2S; // a scale per 16 values
     // q2_K: the 4-bit scales are multiplied into the LDS values (sc*q <= 45), so a sub-block is one integer dot product
     // times d; the 4-bit mins of the two halves go as an int16 pair against the activations' int16 half sums:
@@ -1463,7 +1465,7 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
     const int nsb_all = K / QK_K;
     const int sb_beg  = zs*sb_per_split;
     const int nsb     = min(sb_per_split, nsb_all - sb_beg);
-    const int nstep   = 2*nsb;
+    const int nstep   = 2*nsb + (IS_IQ4NL && sb_beg + nsb == nsb_all ? (K % QK_K)/(QK_K/2) : 0);
     dst += zs*split_stride;
     const char   * wbase = w   + (int64_t) row0*stride_row_w + (int64_t) sb_beg*gkq<T>::bytes;
     const int8_t * ybase = yq  + (int64_t) col0*K + (int64_t) sb_beg*QK_K;
@@ -1519,6 +1521,14 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
             const int2 q01 = *(const int2 *) (b + 8 + 16*j);
             const int2 q23 = *(const int2 *) (b + 16 + 16*j);
             R.a0 = make_int4(hdr.x, hdr.y, 0, 0);
+            R.a1 = make_int4(q01.x, q01.y, q23.x, q23.y);
+        } else if constexpr (IS_IQ4NL) {
+            // 18-byte blocks (d, qs[16] as iq4_xs), block 4*hs + u of the super-block; rows hold an even block count,
+            // so the dwords around a block stay inside its row
+            const char * blk = b + sizeof(block_iq4_nl)*(4*hs + la_u);
+            const int2 q01 = gkq_ld2(blk + 2);
+            const int2 q23 = gkq_ld2(blk + 10);
+            R.a0 = make_int4((int) *(const unsigned short *) blk, 0, 0, 0);
             R.a1 = make_int4(q01.x, q01.y, q23.x, q23.y);
         } else if constexpr (IS_IQ2XS) {
             // 74 bytes: d, qs[32] (9-bit grid index | 7-bit sign index << 9), scales[8]; sub-block ib = 4*hs + u
@@ -1622,8 +1632,7 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
             const unsigned m  = hs ? ((s2 >>  4) | ((s1 >> 6) << 4)) : (s1 & 63);
             const half2 dm = *(const half2 *) &R.a0.x;
             f = make_float2(__low2float(dm)*(float) sc, __high2float(dm)*(float) m);
-        } else if constexpr (T == GGML_TYPE_IQ4_XS) {
-            const int j = 4*hs + la_u;
+        } else if constexpr (T == GGML_TYPE_IQ4_XS || IS_IQ4NL) {
             const int q[4] = {R.a1.x, R.a1.y, R.a1.z, R.a1.w};
             int lo[4], hi[4];
 #pragma unroll
@@ -1637,9 +1646,15 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
                 *(int2 *) &arow[la_u][g4_swz(la_row, k)]     = make_int2(lo[k], lo[k + 1]);
                 *(int2 *) &arow[la_u][g4_swz(la_row, 4 + k)] = make_int2(hi[k], hi[k + 1]);
             }
-            const int ls = (int) ((__builtin_amdgcn_ubfe((unsigned) R.a0.y, 8*(j/2), 8) >> (4*(j % 2))) & 0xF) |
-                           (int) (__builtin_amdgcn_ubfe((unsigned) R.a0.x, 16 + 2*j, 2) << 4);
-            f = make_float2(__half2float(__ushort_as_half((unsigned short) (R.a0.x & 0xFFFF)))*(float) (ls - 32), 0.0f);
+            const float d = __half2float(__ushort_as_half((unsigned short) (R.a0.x & 0xFFFF)));
+            if constexpr (IS_IQ4NL) {
+                f = make_float2(d, 0.0f);
+            } else {
+                const int j  = 4*hs + la_u;
+                const int ls = (int) ((__builtin_amdgcn_ubfe((unsigned) R.a0.y, 8*(j/2), 8) >> (4*(j % 2))) & 0xF) |
+                               (int) (__builtin_amdgcn_ubfe((unsigned) R.a0.x, 16 + 2*j, 2) << 4);
+                f = make_float2(d*(float) (ls - 32), 0.0f);
+            }
         } else if constexpr (IS_IQ2XS) {
             // signs applied bytewise: (g ^ m) + (m & 1) negates where m = 0xFF (every grid byte is > 0: no carries)
             const uint32_t qq[4] = {(uint32_t) R.a0.x & 0xFFFF, (uint32_t) R.a0.x >> 16, (uint32_t) R.a0.y & 0xFFFF,
@@ -2279,9 +2294,12 @@ bool ggml_cuda_gcn_kq_moe_supported(int cc, const ggml_tensor * src0, const ggml
     // iq3_s, iq2_s (Qwen3.8-Flash-Next IQ3_S gate/up) as iq3_xxs; GGML_CUDA_GCN_KQ_MOE_IQ3S=0 / _IQ2S=0: MMQ
     static const int env_iq3s = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_IQ3S"); return e ? atoi(e) : 1; }();
     static const int env_iq2s = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_IQ2S"); return e ? atoi(e) : 1; }();
+    // iq4_nl (its expert down, K = a slice of 640): 32-value blocks, so K in half super-blocks; GGML_CUDA_GCN_KQ_MOE_IQ4NL=0: MMQ
+    static const int env_iq4nl = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_IQ4NL"); return e ? atoi(e) : 1; }();
+    const bool iq4nl = env_iq4nl && src0->type == GGML_TYPE_IQ4_NL;
     const bool iq = src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ4_XS ||
                     src0->type == GGML_TYPE_IQ2_XXS || (env_iq3s && src0->type == GGML_TYPE_IQ3_S) ||
-                    (env_iq2s && src0->type == GGML_TYPE_IQ2_S);
+                    (env_iq2s && src0->type == GGML_TYPE_IQ2_S) || iq4nl;
     // q2_K (DeepSeek V4's expert down) with the K-quant threshold; GGML_CUDA_GCN_KQ_MOE_Q2K=0 off
     static const int env_q2k = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_Q2K"); return e ? atoi(e) : 1; }();
     const bool type_ok = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
@@ -2304,7 +2322,7 @@ bool ggml_cuda_gcn_kq_moe_supported(int cc, const ggml_tensor * src0, const ggml
     // 706 t/s with the tiles here, ub 1024 796 -> 789, ub 2048 (48) 798 -> 811); GGML_CUDA_GCN_KQ_MOE_MIN_AVG_IQ2XXS
     static const int min_avg_xxs = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_MIN_AVG_IQ2XXS"); return e ? atoi(e) : 32; }();
     const int64_t min_avg_t = src0->type == GGML_TYPE_IQ2_XXS ? min_avg_xxs : min_avg_iq;
-    return type_ok && (iq ? n_tokens > dec_max && avg >= min_avg_t : avg >= min_avg) && K % QK_K == 0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    return type_ok && (iq ? n_tokens > dec_max && avg >= min_avg_t : avg >= min_avg) && K % (iq4nl ? QK_K/2 : QK_K) == 0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ids->ne[1] == n_tokens && src0->ne[3] == 1 &&
         src1->ne[3] == 1 && ggml_is_contiguous(src0) && src0->nb[1] % wal == 0 && src0->nb[2] % wal == 0 &&
         ((uintptr_t) src0->data) % wal == 0 && src1->nb[0] == sizeof(float) && src1->nb[2] == src1->ne[1]*src1->nb[1] &&
@@ -2359,6 +2377,7 @@ void ggml_cuda_gcn_kq_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             case GGML_TYPE_IQ3_S:   GKQ4M_BN(GGML_TYPE_IQ3_S);   break;
             case GGML_TYPE_IQ2_S:   GKQ4M_BN(GGML_TYPE_IQ2_S);   break;
             case GGML_TYPE_IQ4_XS:  GKQ4M_BN(GGML_TYPE_IQ4_XS);  break;
+            case GGML_TYPE_IQ4_NL:  GKQ4M_BN(GGML_TYPE_IQ4_NL);  break;
             case GGML_TYPE_Q2_K:    GKQ4M_BN(GGML_TYPE_Q2_K);    break;
             default:                GKQ4M_BN(GGML_TYPE_Q6_K);    break;
         }
