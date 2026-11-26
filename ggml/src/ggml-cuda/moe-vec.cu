@@ -24,6 +24,7 @@ template <> struct moe_vec_traits<GGML_TYPE_Q5_K> { static constexpr int vdr = V
 template <> struct moe_vec_traits<GGML_TYPE_Q6_K> { static constexpr int vdr = VDR_Q6_K_Q8_1_MMVQ; static constexpr moe_vec_dot_t dot = vec_dot_q6_K_q8_1; };
 template <> struct moe_vec_traits<GGML_TYPE_Q2_K> { static constexpr int vdr = VDR_Q2_K_Q8_1_MMVQ; static constexpr moe_vec_dot_t dot = vec_dot_q2_K_q8_1; };
 template <> struct moe_vec_traits<GGML_TYPE_IQ2_XXS> { static constexpr int vdr = VDR_IQ2_XXS_Q8_1_MMVQ; static constexpr moe_vec_dot_t dot = vec_dot_iq2_xxs_q8_1; };
+template <> struct moe_vec_traits<GGML_TYPE_IQ3_S> { static constexpr int vdr = VDR_IQ3_S_Q8_1_MMVQ; static constexpr moe_vec_dot_t dot = vec_dot_iq3_s_q8_1; };
 
 static constexpr int MOE_VEC_NWARPS = 4;
 
@@ -1813,7 +1814,7 @@ static bool moe_vec_type_ok(ggml_type t) {
     switch (t) {
         case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
-        case GGML_TYPE_Q2_K: case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_Q2_K: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ3_S:
             return true;
         default:
             return false;
@@ -2811,6 +2812,7 @@ void ggml_cuda_moe_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
             case GGML_TYPE_Q4_0: return QI4_0; case GGML_TYPE_Q4_1: return QI4_1; case GGML_TYPE_Q5_0: return QI5_0;
             case GGML_TYPE_Q5_1: return QI5_1; case GGML_TYPE_Q8_0: return QI8_0; case GGML_TYPE_Q4_K: return QI4_K;
             case GGML_TYPE_Q5_K: return QI5_K; case GGML_TYPE_Q2_K: return QI2_K; case GGML_TYPE_IQ2_XXS: return QI2_XXS;
+            case GGML_TYPE_IQ3_S: return QI3_S;
             default: return QI6_K;
         }
     }();
@@ -2847,6 +2849,7 @@ void ggml_cuda_moe_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
         MOE_VEC_CASE(GGML_TYPE_Q6_K)
         MOE_VEC_CASE(GGML_TYPE_Q2_K)
         MOE_VEC_CASE(GGML_TYPE_IQ2_XXS)
+        MOE_VEC_CASE(GGML_TYPE_IQ3_S)
         default: GGML_ABORT("unsupported type");
     }
 #undef MOE_VEC_CASE

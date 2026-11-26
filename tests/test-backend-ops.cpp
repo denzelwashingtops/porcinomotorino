@@ -10309,12 +10309,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 16, 4, true, 72, 3, 768));
     // small batches on the per-slot i-quant kernel (GCN: up to 64 tokens, iq2_xxs 32) and just past it
-    for (ggml_type t : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ2_XXS}) {
+    for (ggml_type t : {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S}) {
         for (int64_t nt : {16, 33, 64, 65}) {
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 8, true,  256, nt, 1024));
             test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 8, false, 1024, nt, 256));
         }
     }
+    // iq3_s gate/up at the Qwen3.8-Flash-Next K (2560), 16-token tiles on the grouped path (GGML_CUDA_MOE_VEC=1)
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 32, 8, true, 320, 77, 2560));
     test_cases.emplace_back(new test_moe_glu_pair(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_XS, 512, 256, 300, 3, 16, 4));
     test_cases.emplace_back(new test_moe_glu_pair(GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, 1024, 256, 72, 1, 16, 6, INFINITY));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XS,  GGML_TYPE_F32, 16, 4, true,  72, 3, 768));
