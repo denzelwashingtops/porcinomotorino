@@ -1138,26 +1138,35 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
 
 // qwen4exp GGUFs that store these weights as BF16 (the GSQ quants): load them in the types the fast paths take.
 // LLAMA_HC_Q8=1: hyper-connection down / up as Q8_0, inject as F32. LLAMA_BF16_F32=1 (exact): shared-expert gate, GDN alpha / beta.
+// LLAMA_SHEXP_Q8=1: shared-expert gate / up as Q8_0 and the router as F32 (the persistent shared-expert stage; needs the other two).
 static ggml_type llama_load_type(llm_arch arch, llm_tensor tensor, const ggml_tensor * t) {
     static const bool hc_q8    = [] { const char * e = getenv("LLAMA_HC_Q8");    return e && atoi(e) != 0; }();
     static const bool bf16_f32 = [] { const char * e = getenv("LLAMA_BF16_F32"); return e && atoi(e) != 0; }();
-    const bool is_half = t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16;
-    if (arch != LLM_ARCH_QWEN4EXP || (!is_half && t->type != GGML_TYPE_F32)) {
+    static const bool shexp_q8 = [] { const char * e = getenv("LLAMA_SHEXP_Q8"); return e && atoi(e) != 0; }();
+    if (arch != LLM_ARCH_QWEN4EXP) {
         return t->type;
     }
+    const bool is_half  = t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16;
+    const bool is_float = is_half || t->type == GGML_TYPE_F32;
+    const bool q8_ok    = t->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0;
     switch (tensor) {
         case LLM_TENSOR_HC_ATTN_DOWN:
         case LLM_TENSOR_HC_ATTN_UP:
         case LLM_TENSOR_HC_FFN_DOWN:
         case LLM_TENSOR_HC_FFN_UP:
-            return hc_q8 && t->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0 ? GGML_TYPE_Q8_0 : t->type;
+            return hc_q8 && is_float && q8_ok ? GGML_TYPE_Q8_0 : t->type;
         case LLM_TENSOR_HC_ATTN_INJECT:
         case LLM_TENSOR_HC_FFN_INJECT:
-            return hc_q8 ? GGML_TYPE_F32 : t->type;
+            return hc_q8 && is_float ? GGML_TYPE_F32 : t->type;
         case LLM_TENSOR_FFN_GATE_INP_SHEXP:
         case LLM_TENSOR_SSM_ALPHA:
         case LLM_TENSOR_SSM_BETA:
             return bf16_f32 && is_half ? GGML_TYPE_F32 : t->type;
+        case LLM_TENSOR_FFN_GATE_INP:
+            return shexp_q8 && is_half ? GGML_TYPE_F32 : t->type;
+        case LLM_TENSOR_FFN_GATE_SHEXP:
+        case LLM_TENSOR_FFN_UP_SHEXP:
+            return shexp_q8 && q8_ok && (is_float || ggml_get_type_traits(t->type)->to_float != nullptr) ? GGML_TYPE_Q8_0 : t->type;
         default:
             return t->type;
     }
@@ -1178,6 +1187,8 @@ static std::vector<uint8_t> llama_convert_tensor_data(const ggml_tensor * src, c
         ggml_fp16_to_fp32_row((const ggml_fp16_t *) data, f, n);
     } else if (src->type == GGML_TYPE_BF16) {
         ggml_bf16_to_fp32_row((const ggml_bf16_t *) data, f, n);
+    } else if (ggml_get_type_traits(src->type)->to_float != nullptr) {
+        ggml_get_type_traits(src->type)->to_float(data, f, n);
     } else {
         throw std::runtime_error(format("tensor '%s': no load-time conversion from %s", ggml_get_name(src), ggml_type_name(src->type)));
     }
@@ -1492,7 +1503,7 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
                 __func__, n_created, n_tensors);
     }
     if (n_tensors_converted > 0) {
-        LLAMA_LOG_INFO("%s: %zu tensors are converted at load (LLAMA_HC_Q8 / LLAMA_BF16_F32)\n", __func__, n_tensors_converted);
+        LLAMA_LOG_INFO("%s: %zu tensors are converted at load (LLAMA_HC_Q8 / LLAMA_BF16_F32 / LLAMA_SHEXP_Q8)\n", __func__, n_tensors_converted);
     }
     if (n_tensors_moved > 0) {
         LLAMA_LOG_DEBUG("%s: tensor '%s' (%s) (and %zu others) cannot be used with preferred buffer type %s, using %s instead\n",
