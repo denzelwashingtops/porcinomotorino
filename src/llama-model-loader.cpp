@@ -1136,6 +1136,60 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
     return true;
 }
 
+// qwen4exp GGUFs that store these weights as BF16 (the GSQ quants): load them in the types the fast paths take.
+// LLAMA_HC_Q8=1: hyper-connection down / up as Q8_0, inject as F32. LLAMA_BF16_F32=1 (exact): shared-expert gate, GDN alpha / beta.
+static ggml_type llama_load_type(llm_arch arch, llm_tensor tensor, const ggml_tensor * t) {
+    static const bool hc_q8    = [] { const char * e = getenv("LLAMA_HC_Q8");    return e && atoi(e) != 0; }();
+    static const bool bf16_f32 = [] { const char * e = getenv("LLAMA_BF16_F32"); return e && atoi(e) != 0; }();
+    const bool is_half = t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16;
+    if (arch != LLM_ARCH_QWEN4EXP || (!is_half && t->type != GGML_TYPE_F32)) {
+        return t->type;
+    }
+    switch (tensor) {
+        case LLM_TENSOR_HC_ATTN_DOWN:
+        case LLM_TENSOR_HC_ATTN_UP:
+        case LLM_TENSOR_HC_FFN_DOWN:
+        case LLM_TENSOR_HC_FFN_UP:
+            return hc_q8 && t->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0 ? GGML_TYPE_Q8_0 : t->type;
+        case LLM_TENSOR_HC_ATTN_INJECT:
+        case LLM_TENSOR_HC_FFN_INJECT:
+            return hc_q8 ? GGML_TYPE_F32 : t->type;
+        case LLM_TENSOR_FFN_GATE_INP_SHEXP:
+        case LLM_TENSOR_SSM_ALPHA:
+        case LLM_TENSOR_SSM_BETA:
+            return bf16_f32 && is_half ? GGML_TYPE_F32 : t->type;
+        default:
+            return t->type;
+    }
+}
+
+// the file data of src in the type of dst (F32 or a quantized type)
+static std::vector<uint8_t> llama_convert_tensor_data(const ggml_tensor * src, const void * data, const ggml_tensor * dst) {
+    const int64_t n = ggml_nelements(dst);
+    GGML_ASSERT(n == ggml_nelements(src));
+
+    std::vector<uint8_t> out(ggml_nbytes(dst));
+    std::vector<float> f32(dst->type == GGML_TYPE_F32 ? 0 : n);
+    float * f = dst->type == GGML_TYPE_F32 ? (float *) out.data() : f32.data();
+
+    if (src->type == GGML_TYPE_F32) {
+        memcpy(f, data, n*sizeof(float));
+    } else if (src->type == GGML_TYPE_F16) {
+        ggml_fp16_to_fp32_row((const ggml_fp16_t *) data, f, n);
+    } else if (src->type == GGML_TYPE_BF16) {
+        ggml_bf16_to_fp32_row((const ggml_bf16_t *) data, f, n);
+    } else {
+        throw std::runtime_error(format("tensor '%s': no load-time conversion from %s", ggml_get_name(src), ggml_type_name(src->type)));
+    }
+
+    if (dst->type != GGML_TYPE_F32) {
+        const size_t size = ggml_quantize_chunk(dst->type, f, out.data(), 0, n/dst->ne[0], dst->ne[0], nullptr);
+        GGML_ASSERT(size == out.size());
+    }
+
+    return out;
+}
+
 struct ggml_tensor * llama_model_loader::create_tensor(
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
@@ -1388,6 +1442,20 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return nullptr;
     }
 
+    // converted in load_all_data; host buffers keep the file's type, they may be mapped from the file
+    if (!ggml_backend_buft_is_host(buft)) {
+        const ggml_type type = llama_load_type(get_arch(), tn.tensor, &t_meta);
+        if (type != t_meta.type) {
+            t_meta.type  = type;
+            t_meta.nb[0] = ggml_type_size(type);
+            t_meta.nb[1] = ggml_row_size(type, t_meta.ne[0]);
+            for (size_t dim = 2; dim < GGML_MAX_DIMS; dim++) {
+                t_meta.nb[dim] = t_meta.ne[dim-1]*t_meta.nb[dim-1];
+            }
+            n_tensors_converted++;
+        }
+    }
+
     ggml_context * ctx = ctx_for_buft(buft);
 
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
@@ -1422,6 +1490,9 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
         }
         LLAMA_LOG_INFO("%s: partial load — used %d of %d tensors in the file (rest belong to a sibling model on the same .gguf)\n",
                 __func__, n_created, n_tensors);
+    }
+    if (n_tensors_converted > 0) {
+        LLAMA_LOG_INFO("%s: %zu tensors are converted at load (LLAMA_HC_Q8 / LLAMA_BF16_F32)\n", __func__, n_tensors_converted);
     }
     if (n_tensors_moved > 0) {
         LLAMA_LOG_DEBUG("%s: tensor '%s' (%s) (and %zu others) cannot be used with preferred buffer type %s, using %s instead\n",
@@ -1686,6 +1757,17 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        if (cur->type != weight->tensor->type) {
+            // converted at load (llama_load_type), device buffers only
+            const size_t n_file = ggml_nbytes(weight->tensor);
+            std::vector<no_init<uint8_t>> read_buf(use_mmap ? 0 : n_file);
+            const void * data = load_data_range(*weight, 0, n_file, read_buf.data());
+            const std::vector<uint8_t> conv = llama_convert_tensor_data(weight->tensor, data, cur);
+            ggml_backend_tensor_set(cur, conv.data(), 0, n_size);
+            size_done += n_file;
+            continue;
+        }
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 

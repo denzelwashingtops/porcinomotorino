@@ -179,6 +179,9 @@ struct llama_model_loader {
     ggml_backend_buffer_type_t first_moved_from_buft = nullptr;
     ggml_backend_buffer_type_t first_moved_to_buft = nullptr;
 
+    // tensors whose type is converted at load (LLAMA_HC_Q8, LLAMA_BF16_F32)
+    size_t n_tensors_converted = 0;
+
     llama_model_loader(
         struct gguf_context * metadata,
         llama_model_set_tensor_data_t set_tensor_data,
