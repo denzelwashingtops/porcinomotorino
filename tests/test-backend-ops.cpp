@@ -10307,6 +10307,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 16, 4, true, 72, 3, 768));
     }
+    // its iq4_nl / q2_0 down on the same kernel (2560 x 384 / 256 slices, up to 64 tokens), plus a ragged shape
+    for (ggml_type t : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0}) {
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 10, false, 2560, 1, 384));
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 10, false, 2560, 4, 256));
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 10, false, 2560, 33, 320));
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 16, 4, false, 72, 3, 192));
+    }
     // DeepSeek V4 Flash IQ2XXS at TP4 prefill (expert-grouped GEMM): gate/up iq2_xxs 512 x 4096, down q2_K 4096 x 512
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 256, 6, true,  512,  512, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 256, 6, false, 4096, 512, 512));
