@@ -12600,6 +12600,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 256, 16, 4096, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 256, 300, 4096, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 200, 2048, 2048, {1, 1}, {1, 1}));
+    // K >= 8192 in slices of 512: the BF16 320 x 10240 hyper-connection down projection of Qwen3.8-Flash-Next
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 320, 320, 10240, {1, 1}, {1, 1}));
     // GCN single-token dense q4_K / q5_K matvec and its gate/up + SwiGLU fusion (GGML_CUDA_GCN_KQ_MV1): long K, odd rows
     for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K}) {
         test_cases.emplace_back(new test_mul_mat_vec_fusion(t, GGML_GLU_OP_SWIGLU, 1, 4096, 4096, false, 1, 1, false, false, true, false, {1, 1}));
