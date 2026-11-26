@@ -124,7 +124,9 @@ bool ggml_cuda_mm_tile_f_supported(const ggml_tensor * src0, const ggml_tensor *
     // take the split-K rows_small_t kernel (GGML_CUDA_MM_TILE_F_SMALL_N=1 on)
     static const bool small_n = [] { const char * e = getenv("GGML_CUDA_MM_TILE_F_SMALL_N"); return e && atoi(e) != 0; }(); // opt-in: 14 vs 18 us isolated, neutral in-model
     const bool small = small_n && N >= 2 && N <= 8 && src0->type == GGML_TYPE_F32 && M >= 128 && M <= 4096;
-    if ((N <= 8 && !small) || M < 2 || (!small && M > (src0->type == GGML_TYPE_F32 ? 64 : 256)) || K % 4 != 0 || K > INT_MAX || M > INT_MAX || N > INT_MAX) {
+    // a single BF16 row (Qwen3.8-Flash-Next's shared-expert gate, 1 x 2560 at prefill) has no other path than rocBLAS: 190 us
+    const int64_t min_rows = src0->type == GGML_TYPE_BF16 ? 1 : 2;
+    if ((N <= 8 && !small) || M < min_rows || (!small && M > (src0->type == GGML_TYPE_F32 ? 64 : 256)) || K % 4 != 0 || K > INT_MAX || M > INT_MAX || N > INT_MAX) {
         return false;
     }
     const size_t ts = ggml_type_size(src0->type);

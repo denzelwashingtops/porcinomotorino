@@ -10506,6 +10506,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // a single BF16 row on the same path (Qwen3.8-Flash-Next's shared-expert gate)
+    for (int n : {9, 320}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 1, n, 2560, {1, 1}, {1, 1}));
+    }
     for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_get_rows_mean(t, 128, 64, 4, 16, 1));
         test_cases.emplace_back(new test_get_rows_mean(t, 128, 1024, 4, 256, 2));
