@@ -12532,12 +12532,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 10, true, 320, 320, 2560));
         test_cases.emplace_back(new test_moe_glu_pair(t, GGML_TYPE_IQ4_NL, 2560, 320, 2560, 320, 64, 10));
     }
-    // its iq4_nl expert down on the same tiles: 32-value blocks, K = the 384 / 256 slices of the 640-wide expert FFN
-    for (int64_t k : {384, 256, 1024}) {
-        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 64, 10, false, 2560, 320, k));
-        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 32, 8, false, 1000, 77, k));
+    // its iq4_nl / q2_0 expert down on the same tiles: 32- / 64-value blocks, K = the 384 / 256 slices of the 640-wide
+    // expert FFN
+    for (ggml_type t : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0}) {
+        for (int64_t k : {384, 256, 1024}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 10, false, 2560, 320, k));
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 32, 8, false, 1000, 77, k));
+        }
+        test_cases.emplace_back(new test_moe_glu_pair(GGML_TYPE_IQ2_S, t, 2560, 384, 2560, 320, 64, 10));
     }
-    test_cases.emplace_back(new test_moe_glu_pair(GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, 2560, 384, 2560, 320, 64, 10));
     // GLM-5-Next MoE gate/up + SWIGLU_CLAMP on the GCN row-lane pair: decode / verify / prefill-sized batches, the TP4
     // expert slice (512 rows) and the full 2048
     for (int64_t m_batch : {1, 2, 4, 64}) {

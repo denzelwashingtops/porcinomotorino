@@ -398,6 +398,7 @@ template <> struct gkq<GGML_TYPE_IQ2_XXS> { static constexpr int bytes = sizeof(
 template <> struct gkq<GGML_TYPE_IQ3_XXS> { static constexpr int bytes = sizeof(block_iq3_xxs); static constexpr int nfetch = 4; };
 template <> struct gkq<GGML_TYPE_IQ3_S>   { static constexpr int bytes = sizeof(block_iq3_s);   static constexpr int nfetch = 4; };
 template <> struct gkq<GGML_TYPE_IQ2_S>   { static constexpr int bytes = sizeof(block_iq2_s);   static constexpr int nfetch = 4; };
+template <> struct gkq<GGML_TYPE_Q2_0>    { static constexpr int bytes = 4*sizeof(block_q2_0);  static constexpr int nfetch = 4; };
 template <> struct gkq<GGML_TYPE_Q6_K>   { static constexpr int bytes = sizeof(block_q6_K);   static constexpr int nfetch = 15; };
 // q3_K: 110-byte super-blocks (2-byte aligned); scales per 16 values, so it runs the q6_K compute path
 template <> struct gkq<GGML_TYPE_Q3_K>   { static constexpr int bytes = sizeof(block_q3_K);   static constexpr int nfetch = 12; };
@@ -1318,11 +1319,11 @@ static __global__ void gcn_q8x_quantize(const float * __restrict__ x, int8_t * _
 #ifndef GKQ_IQ2_PACK
 #define GKQ_IQ2_PACK 1
 #endif
-static __device__ __forceinline__ uint32_t gkq_iq2_unpack4(const uint32_t c8) {
+static __device__ __forceinline__ uint32_t gkq_iq2_unpack4(const uint32_t c8, const uint32_t tab = 0x002B1908u) {
     uint32_t x = c8 & 0xFF;                        // codes of 4 values, 2 bits each
     x = (x | (x << 12)) & 0x000F000Fu;             // values 0,1 -> bits 0..3, values 2,3 -> bits 16..19
     x = (x | (x <<  6)) & 0x03030303u;             // one code per byte
-    return __builtin_amdgcn_perm(0u, 0x002B1908u, x);
+    return __builtin_amdgcn_perm(0u, tab, x);      // tab: the byte of each code (q2_0: -1, 0, 1, 2)
 }
 // the iq3s_grid in LDS as 3-bit codes (every grid byte is 2*c + 1): 1 KiB as iq3xxs_grid, so the tiles keep their blocks
 // per CU (the 2 KiB table drops the 32-token tile from 4 to 3 and the 64-token tile from 3 to 2)
@@ -1388,6 +1389,8 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
     constexpr bool IS_IQ2S   = T == GGML_TYPE_IQ2_S;
     // iq4_nl (the same model's expert down): 32-value blocks as q8_0, values as iq4_xs; K may end on half a super-block
     constexpr bool IS_IQ4NL  = T == GGML_TYPE_IQ4_NL;
+    // q2_0 (its other expert down type): 64-value blocks of 2-bit codes (value = code - 1) with one scale
+    constexpr bool IS_Q20    = T == GGML_TYPE_Q2_0;
     constexpr bool TWO_SC  = T == GGML_TYPE_Q6_K || T == GGML_TYPE_Q3_K || IS_IQ2XS || IS_IQ2S; // a scale per 16 values
     // q2_K: the 4-bit scales are multiplied into the LDS values (sc*q <= 45), so a sub-block is one integer dot product
     // times d; the 4-bit mins of the two halves go as an int16 pair against the activations' int16 half sums:
@@ -1465,7 +1468,7 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
     const int nsb_all = K / QK_K;
     const int sb_beg  = zs*sb_per_split;
     const int nsb     = min(sb_per_split, nsb_all - sb_beg);
-    const int nstep   = 2*nsb + (IS_IQ4NL && sb_beg + nsb == nsb_all ? (K % QK_K)/(QK_K/2) : 0);
+    const int nstep   = 2*nsb + ((IS_IQ4NL || IS_Q20) && sb_beg + nsb == nsb_all ? (K % QK_K)/(QK_K/2) : 0);
     dst += zs*split_stride;
     const char   * wbase = w   + (int64_t) row0*stride_row_w + (int64_t) sb_beg*gkq<T>::bytes;
     const int8_t * ybase = yq  + (int64_t) col0*K + (int64_t) sb_beg*QK_K;
@@ -1530,6 +1533,14 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
             const int2 q23 = gkq_ld2(blk + 10);
             R.a0 = make_int4((int) *(const unsigned short *) blk, 0, 0, 0);
             R.a1 = make_int4(q01.x, q01.y, q23.x, q23.y);
+        } else if constexpr (IS_Q20) {
+            // 18-byte blocks of 64 values (d, qs[16]): sub-block j = 4*hs + u is half j % 2 of block j / 2 (rows hold an
+            // even block count, as iq4_nl)
+            const int j = 4*hs + la_u;
+            const char * blk = b + sizeof(block_q2_0)*(j/2);
+            const int2 q = gkq_ld2(blk + 2 + 8*(j % 2));
+            R.a0 = make_int4(q.x, q.y, 0, 0);
+            R.a1 = make_int4((int) *(const unsigned short *) blk, 0, 0, 0);
         } else if constexpr (IS_IQ2XS) {
             // 74 bytes: d, qs[32] (9-bit grid index | 7-bit sign index << 9), scales[8]; sub-block ib = 4*hs + u
             const int  ib = 4*hs + la_u;
@@ -1655,6 +1666,15 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
                                (int) (__builtin_amdgcn_ubfe((unsigned) R.a0.x, 16 + 2*j, 2) << 4);
                 f = make_float2(d*(float) (ls - 32), 0.0f);
             }
+        } else if constexpr (IS_Q20) {
+            const uint32_t qq[2] = {(uint32_t) R.a0.x, (uint32_t) R.a0.y};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t c = qq[k/2] >> (16*(k % 2));
+                *(int2 *) &arow[la_u][g4_swz(la_row, 2*k)] =
+                    make_int2((int) gkq_iq2_unpack4(c, 0x020100FFu), (int) gkq_iq2_unpack4(c >> 8, 0x020100FFu));
+            }
+            f = make_float2(__half2float(__ushort_as_half((unsigned short) R.a1.x)), 0.0f);
         } else if constexpr (IS_IQ2XS) {
             // signs applied bytewise: (g ^ m) + (m & 1) negates where m = 0xFF (every grid byte is > 0: no carries)
             const uint32_t qq[4] = {(uint32_t) R.a0.x & 0xFFFF, (uint32_t) R.a0.x >> 16, (uint32_t) R.a0.y & 0xFFFF,
@@ -2294,12 +2314,14 @@ bool ggml_cuda_gcn_kq_moe_supported(int cc, const ggml_tensor * src0, const ggml
     // iq3_s, iq2_s (Qwen3.8-Flash-Next IQ3_S gate/up) as iq3_xxs; GGML_CUDA_GCN_KQ_MOE_IQ3S=0 / _IQ2S=0: MMQ
     static const int env_iq3s = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_IQ3S"); return e ? atoi(e) : 1; }();
     static const int env_iq2s = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_IQ2S"); return e ? atoi(e) : 1; }();
-    // iq4_nl (its expert down, K = a slice of 640): 32-value blocks, so K in half super-blocks; GGML_CUDA_GCN_KQ_MOE_IQ4NL=0: MMQ
+    // iq4_nl, q2_0 (its expert down, K = a slice of 640): 32- / 64-value blocks, so K in half super-blocks;
+    // GGML_CUDA_GCN_KQ_MOE_IQ4NL=0 / _Q20=0: MMQ
     static const int env_iq4nl = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_IQ4NL"); return e ? atoi(e) : 1; }();
-    const bool iq4nl = env_iq4nl && src0->type == GGML_TYPE_IQ4_NL;
+    static const int env_q20   = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_Q20"); return e ? atoi(e) : 1; }();
+    const bool blk_dn = (env_iq4nl && src0->type == GGML_TYPE_IQ4_NL) || (env_q20 && src0->type == GGML_TYPE_Q2_0);
     const bool iq = src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ3_XXS || src0->type == GGML_TYPE_IQ4_XS ||
                     src0->type == GGML_TYPE_IQ2_XXS || (env_iq3s && src0->type == GGML_TYPE_IQ3_S) ||
-                    (env_iq2s && src0->type == GGML_TYPE_IQ2_S) || iq4nl;
+                    (env_iq2s && src0->type == GGML_TYPE_IQ2_S) || blk_dn;
     // q2_K (DeepSeek V4's expert down) with the K-quant threshold; GGML_CUDA_GCN_KQ_MOE_Q2K=0 off
     static const int env_q2k = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_Q2K"); return e ? atoi(e) : 1; }();
     const bool type_ok = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
@@ -2322,7 +2344,7 @@ bool ggml_cuda_gcn_kq_moe_supported(int cc, const ggml_tensor * src0, const ggml
     // 706 t/s with the tiles here, ub 1024 796 -> 789, ub 2048 (48) 798 -> 811); GGML_CUDA_GCN_KQ_MOE_MIN_AVG_IQ2XXS
     static const int min_avg_xxs = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_MIN_AVG_IQ2XXS"); return e ? atoi(e) : 32; }();
     const int64_t min_avg_t = src0->type == GGML_TYPE_IQ2_XXS ? min_avg_xxs : min_avg_iq;
-    return type_ok && (iq ? n_tokens > dec_max && avg >= min_avg_t : avg >= min_avg) && K % (iq4nl ? QK_K/2 : QK_K) == 0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    return type_ok && (iq ? n_tokens > dec_max && avg >= min_avg_t : avg >= min_avg) && K % (blk_dn ? QK_K/2 : QK_K) == 0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ids->ne[1] == n_tokens && src0->ne[3] == 1 &&
         src1->ne[3] == 1 && ggml_is_contiguous(src0) && src0->nb[1] % wal == 0 && src0->nb[2] % wal == 0 &&
         ((uintptr_t) src0->data) % wal == 0 && src1->nb[0] == sizeof(float) && src1->nb[2] == src1->ne[1]*src1->nb[1] &&
@@ -2378,6 +2400,7 @@ void ggml_cuda_gcn_kq_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             case GGML_TYPE_IQ2_S:   GKQ4M_BN(GGML_TYPE_IQ2_S);   break;
             case GGML_TYPE_IQ4_XS:  GKQ4M_BN(GGML_TYPE_IQ4_XS);  break;
             case GGML_TYPE_IQ4_NL:  GKQ4M_BN(GGML_TYPE_IQ4_NL);  break;
+            case GGML_TYPE_Q2_0:    GKQ4M_BN(GGML_TYPE_Q2_0);    break;
             case GGML_TYPE_Q2_K:    GKQ4M_BN(GGML_TYPE_Q2_K);    break;
             default:                GKQ4M_BN(GGML_TYPE_Q6_K);    break;
         }
