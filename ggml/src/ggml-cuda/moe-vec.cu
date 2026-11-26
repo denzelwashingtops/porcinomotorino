@@ -1125,13 +1125,14 @@ static __global__ void moe_coal_kq_ls_dd(
 // bytewise as in moe_rowlane_iq2xxs (every grid byte is > 0, so (g ^ m) + (m & 1) negates without carries); the
 // sub-block sums are scaled in integer math (iq2_xs: (2*ls + 1) per 16 values, / 8; iq3_xxs: (2*ls + 1), / 4), which is
 // the arithmetic of vec_dot_iq2_xs_q8_1 / vec_dot_iq3_xxs_q8_1 without their integer rounding.
+// iq3_s (Qwen3.8-Flash-Next IQ3_S gate/up): 9-bit grid indices and one stored sign bit per value, scale (2*ls + 1).
 static __device__ __forceinline__ uint32_t moe_iq_u16x2(const char * p) { // 4 bytes at a 2-byte aligned address
     return (uint32_t) *(const uint16_t *) p | ((uint32_t) *(const uint16_t *) (p + 2) << 16);
 }
 
 // one item's weight bytes (loaded ahead of their use): iq2_xs: d, qs of the sub-block (4 x 16 bits), its scale byte;
 // iq3_xxs: d, the 8 grid indices, the signs | scale word; iq4_xs: d, the sub-block's 16 qs bytes (a, b, c, e), its
-// 6-bit scale - 32 (s)
+// 6-bit scale - 32 (s); iq3_s: d, the 8 qs bytes (a, b), the 4 sign bytes (c), qh | scale << 8 (e)
 struct moe_iq_raw {
     uint32_t a, b, c, e;
     uint16_t d;
@@ -1165,6 +1166,14 @@ static __device__ __forceinline__ moe_iq_raw moe_iq_load(const char * __restrict
         r.d = *(const uint16_t *) b;
         r.a = moe_iq_u16x2(b + 2 + 8*ib);
         r.b = moe_iq_u16x2(b + 6 + 8*ib);
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        // 110 bytes: d, qs[64] (grid index low bytes, 4 values each), qh[8] (their 9th bits), signs[32], scales[4]
+        const char * b = row + sb*sizeof(block_iq3_s);
+        r.d = *(const uint16_t *) b;
+        r.a = moe_iq_u16x2(b + 2 + 8*ib);
+        r.b = moe_iq_u16x2(b + 6 + 8*ib);
+        r.c = moe_iq_u16x2(b + 2 + QK_K/4 + QK_K/32 + 4*ib);
+        r.e = (uint8_t) b[2 + QK_K/4 + ib] | ((((uint8_t) b[2 + QK_K/4 + QK_K/32 + QK_K/8 + ib/2] >> (4*(ib & 1))) & 0xFu) << 8);
     } else {
         static_assert(type == GGML_TYPE_IQ3_XXS, "unsupported type");
         // 98 bytes: d, qs[64] (grid indices, 4 values each), then per sub-block 4 x 7-bit sign sets | scale << 28
@@ -1220,6 +1229,20 @@ static __device__ __forceinline__ float moe_iq_dot(const moe_iq_raw & r, const b
             s = ggml_cuda_dp4a(v1, yq[2*k + 1], ggml_cuda_dp4a(v0, yq[2*k], s));
         }
         return d*0.125f*__low2float(yb->ds)*(float) ((2*(int) (r.b >> 28) + 1)*s);
+    } else if constexpr (type == GGML_TYPE_IQ3_S) {
+        // 4 values per grid entry (iq3s_grid in g3; index: qs byte | qh bit << 8), sg indexed by the sign byte
+        int s = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t ii = (k < 2 ? r.a : r.b) >> (16*(k & 1));
+            const uint32_t gl = g3[(ii & 0xFF)        | ((r.e << (8 - 2*k)) & 0x100)];
+            const uint32_t gh = g3[((ii >> 8) & 0xFF) | ((r.e << (7 - 2*k)) & 0x100)];
+            const uint2 m = sg[(r.c >> (8*k)) & 0xFF];
+            const int v0 = (int) ((gl ^ m.x) + (m.x & 0x01010101u));
+            const int v1 = (int) ((gh ^ m.y) + (m.y & 0x01010101u));
+            s = ggml_cuda_dp4a(v1, yq[2*k + 1], ggml_cuda_dp4a(v0, yq[2*k], s));
+        }
+        return d*__low2float(yb->ds)*(float) ((2*(int) (r.e >> 8) + 1)*s);
     } else {
         int s = 0;
 #pragma unroll
@@ -1254,10 +1277,11 @@ static __global__ void moe_coal_iq(
     constexpr bool X2 = type == GGML_TYPE_IQ2_XS;
     constexpr bool I4 = type == GGML_TYPE_IQ4_XS; // no LDS tables
     constexpr bool XX = type == GGML_TYPE_IQ2_XXS;
+    constexpr bool S3 = type == GGML_TYPE_IQ3_S;
     constexpr int  PF = MOE_IQ_PF;
     __shared__ uint2    g2[X2 ? 512 : XX ? 256 : 1];     // iq2xs_grid / iq2xxs_grid
-    __shared__ uint32_t g3[X2 || I4 || XX ? 1 : 256];    // iq3xxs_grid
-    __shared__ uint2    sg[I4 ? 1 : 128];         // ksigns_iq2xs expanded to byte masks (0x00 / 0xFF per value)
+    __shared__ uint32_t g3[X2 || I4 || XX ? 1 : S3 ? 512 : 256];    // iq3xxs_grid / iq3s_grid
+    __shared__ uint2    sg[I4 ? 1 : S3 ? 256 : 128];         // ksigns_iq2xs expanded to byte masks (0x00 / 0xFF per value); iq3_s: of the sign byte
     extern __shared__ int4 ys_raw[];
     block_q8_1 * ys = (block_q8_1 *) ys_raw;
 
@@ -1273,11 +1297,15 @@ static __global__ void moe_coal_iq(
     } else if constexpr (XX) {
         const uint64_t g = iq2xxs_grid[threadIdx.x];
         g2[threadIdx.x] = make_uint2((uint32_t) g, (uint32_t) (g >> 32));
+    } else if constexpr (S3) {
+        for (int i = threadIdx.x; i < 512; i += 256) {
+            g3[i] = iq3s_grid[i];
+        }
     } else if constexpr (!I4) {
         g3[threadIdx.x] = iq3xxs_grid[threadIdx.x];
     }
-    if (!I4 && threadIdx.x < 128) {
-        const uint32_t s = ksigns_iq2xs[threadIdx.x];
+    if (!I4 && threadIdx.x < (S3 ? 256 : 128)) {
+        const uint32_t s = S3 ? threadIdx.x : ksigns_iq2xs[threadIdx.x];
         uint32_t lo = 0, hi = 0;
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
@@ -1375,11 +1403,12 @@ static __global__ void moe_coal_iq_flat(
     constexpr bool X2 = type == GGML_TYPE_IQ2_XS;
     constexpr bool I4 = type == GGML_TYPE_IQ4_XS;
     constexpr bool XX = type == GGML_TYPE_IQ2_XXS;
+    constexpr bool S3 = type == GGML_TYPE_IQ3_S;
     constexpr int  PF = 2;
     constexpr int  RPT = 256/LPR; // rows per task
     __shared__ uint2    g2[X2 ? 512 : XX ? 256 : 1];
-    __shared__ uint32_t g3[X2 || I4 || XX ? 1 : 256];
-    __shared__ uint2    sg[I4 ? 1 : 128];
+    __shared__ uint32_t g3[X2 || I4 || XX ? 1 : S3 ? 512 : 256];
+    __shared__ uint2    sg[I4 ? 1 : S3 ? 256 : 128];
     extern __shared__ int4 ys_raw[];
     block_q8_1 * ys = (block_q8_1 *) ys_raw;
 
@@ -1393,11 +1422,15 @@ static __global__ void moe_coal_iq_flat(
     } else if constexpr (XX) {
         const uint64_t g = iq2xxs_grid[threadIdx.x];
         g2[threadIdx.x] = make_uint2((uint32_t) g, (uint32_t) (g >> 32));
+    } else if constexpr (S3) {
+        for (int i = threadIdx.x; i < 512; i += 256) {
+            g3[i] = iq3s_grid[i];
+        }
     } else if constexpr (!I4) {
         g3[threadIdx.x] = iq3xxs_grid[threadIdx.x];
     }
-    if (!I4 && threadIdx.x < 128) {
-        const uint32_t sv = ksigns_iq2xs[threadIdx.x];
+    if (!I4 && threadIdx.x < (S3 ? 256 : 128)) {
+        const uint32_t sv = S3 ? threadIdx.x : ksigns_iq2xs[threadIdx.x];
         uint32_t lo = 0, hi = 0;
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
@@ -2233,10 +2266,12 @@ bool ggml_cuda_moe_vec_supported(int cc, const ggml_tensor * src0, const ggml_te
 // iq2_xs / iq3_xxs / iq4_xs / iq2_xxs experts at small batches (1..64 tokens, iq2_xxs 1..32) on GCN: moe_coal_iq (GGML_CUDA_MOE_IQ_DEC=0:
 // MMVQ; GGML_CUDA_MOE_IQ4_DEC=0 / GGML_CUDA_MOE_IQ2XXS_DEC=0: the previous path for that type only; iq2_xxs = DeepSeek V4
 // Flash IQ2XXS gate/up). iq4_xs (GLM-5.3 Q2 down, layers 11/12/44) only without a GLU partner.
+// iq3_s (Qwen3.8-Flash-Next IQ3_S gate/up) as iq3_xxs; GGML_CUDA_MOE_IQ3S_DEC=0: the previous path (MMVQ / MMQ).
 static bool moe_iq_dec_ok(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
     static const int env  = moe_vec_env("GGML_CUDA_MOE_IQ_DEC", 1);
     static const int env4 = moe_vec_env("GGML_CUDA_MOE_IQ4_DEC", 1);
     static const int envx = moe_vec_env("GGML_CUDA_MOE_IQ2XXS_DEC", 1);
+    static const int env3 = moe_vec_env("GGML_CUDA_MOE_IQ3S_DEC", 1);
     const bool bcast = src1->ne[1] == 1;
     const bool i4    = src0->type == GGML_TYPE_IQ4_XS;
     const int  al    = i4 ? 8 : 2; // iq4_xs loads qs as 8-byte pairs
@@ -2247,7 +2282,7 @@ static bool moe_iq_dec_ok(int cc, const ggml_tensor * src0, const ggml_tensor * 
     static const int env_max = moe_vec_env("GGML_CUDA_MOE_IQ_DEC_MAX", 0);
     const int max_tok = env_max > 0 ? std::min(env_max, 256) : src0->type == GGML_TYPE_IQ2_XXS ? 32 : 64;
     return env && GGML_CUDA_CC_IS_GCN(cc) && (src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ3_XXS || (i4 && env4) ||
-         (src0->type == GGML_TYPE_IQ2_XXS && envx)) &&
+         (src0->type == GGML_TYPE_IQ2_XXS && envx) || (src0->type == GGML_TYPE_IQ3_S && env3)) &&
         src0->ne[0] % QK_K == 0 && src0->ne[0] <= 8192 && src0->ne[3] == 1 && ggml_is_contiguous(src0) &&
         src0->nb[1] % al == 0 && src0->nb[2] % al == 0 && ((uintptr_t) src0->data) % al == 0 &&
         src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && src1->ne[3] == 1 && src1->nb[0] == sizeof(float) &&
@@ -2360,6 +2395,8 @@ void ggml_cuda_moe_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
                 MOE_IQ_FLAT_L(GGML_TYPE_IQ4_XS, false)
             } else if (src0->type == GGML_TYPE_IQ2_XXS) {
                 if (up_src0) { MOE_IQ_FLAT_L(GGML_TYPE_IQ2_XXS, true) } else { MOE_IQ_FLAT_L(GGML_TYPE_IQ2_XXS, false) }
+            } else if (src0->type == GGML_TYPE_IQ3_S) {
+                if (up_src0) { MOE_IQ_FLAT_L(GGML_TYPE_IQ3_S, true) } else { MOE_IQ_FLAT_L(GGML_TYPE_IQ3_S, false) }
             } else {
                 if (up_src0) { MOE_IQ_FLAT_L(GGML_TYPE_IQ3_XXS, true) } else { MOE_IQ_FLAT_L(GGML_TYPE_IQ3_XXS, false) }
             }
@@ -2394,6 +2431,8 @@ void ggml_cuda_moe_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
             MOE_IQ_L(GGML_TYPE_IQ4_XS, false)
         } else if (src0->type == GGML_TYPE_IQ2_XXS) {
             if (up_src0) { MOE_IQ_L(GGML_TYPE_IQ2_XXS, true) } else { MOE_IQ_L(GGML_TYPE_IQ2_XXS, false) }
+        } else if (src0->type == GGML_TYPE_IQ3_S) {
+            if (up_src0) { MOE_IQ_L(GGML_TYPE_IQ3_S, true) } else { MOE_IQ_L(GGML_TYPE_IQ3_S, false) }
         } else {
             if (up_src0) { MOE_IQ_L(GGML_TYPE_IQ3_XXS, true) } else { MOE_IQ_L(GGML_TYPE_IQ3_XXS, false) }
         }

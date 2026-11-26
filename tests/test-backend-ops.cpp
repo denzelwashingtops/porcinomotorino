@@ -10298,6 +10298,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 16, 4, false, 40, 3, 768));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 16, 4, true,  72, 2, 256));
+    // Qwen3.8-Flash-Next IQ3_S MoE decode / MTP verify (GCN: moe_coal_iq): iq3_s gate/up at a 2-way -sm tensor slice
+    // (320 x 2560), plain and as the fused gate/up pair with the iq4_nl down, plus a ragged row count
+    for (int64_t nt : {1, 2, 3, 4}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 64, 10, true, 320, nt, 2560));
+        test_cases.emplace_back(new test_moe_glu_pair(GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, 2560, 320, 2560, nt, 64, 10));
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ3_S, GGML_TYPE_F32, 16, 4, true, 72, 3, 768));
     // DeepSeek V4 Flash IQ2XXS at TP4 prefill (expert-grouped GEMM): gate/up iq2_xxs 512 x 4096, down q2_K 4096 x 512
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 256, 6, true,  512,  512, 4096));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q2_K,    GGML_TYPE_F32, 256, 6, false, 4096, 512, 512));
