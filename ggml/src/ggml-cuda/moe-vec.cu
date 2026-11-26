@@ -2430,11 +2430,13 @@ void ggml_cuda_moe_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
         moe_vec_quantize_gather<<<dim3((ne10_pad + 255)/256, bcast ? ne12 : n_slots), 256, 0, stream>>>((const float *) src1->data,
             nullptr, yd.get(), ne00, ne10_pad, (bcast ? src1->nb[2] : src1->nb[1]) / sizeof(float));
         // GGML_CUDA_MOE_IQ_FLAT: 1 (default) the flat grid (1..2 tokens) for iq2_xs / iq3_xxs / iq4_xs (GLM-5.3 Q2 TP4 tg
-        // 65.8 -> 67.6 t/s) but not iq2_xxs (DeepSeek V4: 43.1 -> 42.6-43.0), 2 every type, 0 off;
+        // 65.8 -> 67.6 t/s) but not iq2_xxs (DeepSeek V4: 43.1 -> 42.6-43.0) nor iq3_s / iq2_s (Qwen3.8-Flash-Next IQ3_S
+        // TP2, 256 / 384-row slices: the pair 40-53 -> 32-37 us), 2 every type, 0 off;
         // GGML_CUDA_MOE_IQ_FLAT_WHICH: 1 (default) the gate/up pair only (the down is neutral), 0 both, 2 the down only
         static const int flat_env   = moe_vec_env("GGML_CUDA_MOE_IQ_FLAT", 1);
         static const int flat_which = moe_vec_env("GGML_CUDA_MOE_IQ_FLAT_WHICH", 1);
-        const bool flat_type  = (flat_env == 2 || (flat_env == 1 && src0->type != GGML_TYPE_IQ2_XXS)) &&
+        const bool flat_def   = src0->type != GGML_TYPE_IQ2_XXS && src0->type != GGML_TYPE_IQ3_S && src0->type != GGML_TYPE_IQ2_S;
+        const bool flat_type  = (flat_env == 2 || (flat_env == 1 && flat_def)) &&
             src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_Q2_0; // down only: no flat variant
         const bool flat_which_ok = flat_which == 0 || (flat_which == 1 && up_src0) || (flat_which == 2 && !up_src0);
         static const int flat_max_tok = moe_vec_env("GGML_CUDA_MOE_IQ_FLAT_MAX_TOK", 2); // GLM pp2 105.6 -> 107.2, pp4 153.2 -> 152.3
