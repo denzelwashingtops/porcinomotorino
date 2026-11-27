@@ -7024,6 +7024,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         int mm_idx = -1;
         const int n = ggml_cuda_hc_attn_gate_match(cgraph, i, &mm_idx);
         if (n > 0) {
+            if (mm_idx >= 0 && ggml_cuda_hc_attn_out_fuse(*cuda_ctx, cgraph, i, mm_idx)) {
+                return mm_idx - i;
+            }
             ggml_cuda_hc_attn_gate(*cuda_ctx, cgraph, i, mm_idx);
             return n - 1;
         }
@@ -7047,6 +7050,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             if (z_mm >= 0) {
                 // the gate's up projection first (it does not read the norm), then the fused norm and gate
                 ggml_cuda_compute_forward(*cuda_ctx, cgraph->nodes[z_mm]);
+            }
+            if (mm_idx >= 0 && ggml_cuda_hc_gdn_out_fuse(*cuda_ctx, cgraph, i, mm_idx, z_mm >= 0 ? 1 : 0)) {
+                return mm_idx - i;
             }
             ggml_cuda_hc_gdn_gated_norm(*cuda_ctx, cgraph, i, mm_idx, z_mm >= 0 ? 1 : 0);
             return n - 1;
@@ -7244,6 +7250,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             ggml_tensor * silu = cgraph->nodes[is + 1];
             const ggml_tensor * qv = cgraph->nodes[is + 2], * qr = cgraph->nodes[is + 3], * kv = cgraph->nodes[is + 5], * kr = cgraph->nodes[is + 6];
             ggml_tensor * qs = cgraph->nodes[is + 4], * ks = cgraph->nodes[is + 7];
+            bool has_state_rows = false;
+            for (const auto & e : cuda_ctx->conv_state_rows) {
+                if (e.first == node && e.second) {
+                    has_state_rows = true;
+                    break;
+                }
+            }
             ok = silu->op == GGML_OP_UNARY && silu->src[0] == cgraph->nodes[is] && ggml_node_get_use_count(cgraph, is) == 1 &&
                  qv->op == GGML_OP_VIEW && qv->src[0] == silu && qr->op == GGML_OP_RMS_NORM && qr->src[0] == qv &&
                  qs->op == GGML_OP_SCALE && qs->src[0] == qr &&
@@ -7253,7 +7266,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                  ggml_node_get_use_count(cgraph, is + 5) == 1 && ggml_node_get_use_count(cgraph, is + 6) == 1 &&
                  !(qr->flags & GGML_TENSOR_FLAG_OUTPUT) && !(kr->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                  !(cgraph->nodes[is]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
-                 ggml_cuda_gdn_conv_block_dec_ok(node, cgraph->nodes[is], silu, tc, n_slots, qr, qs, kr, ks, &need_barrier);
+                 ggml_cuda_gdn_conv_block_dec_ok(node, cgraph->nodes[is], silu, tc, n_slots, qr, qs, kr, ks, &need_barrier, has_state_rows);
             // the unrelated nodes run after the kernel: they may not read or write its outputs
             const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
                 const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;

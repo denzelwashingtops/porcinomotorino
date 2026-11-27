@@ -30,6 +30,9 @@ int ggml_cuda_hc_persist_done(ggml_backend_cuda_context & ctx, const ggml_tensor
 // GDN gated norm (RMS_NORM, MUL, RESHAPE, SIGMOID, MUL) in one kernel, with the q8_1 copy of the output projection input
 int  ggml_cuda_hc_gdn_gated_norm_match(const ggml_cgraph * cgraph, int i, int * mm_idx, int * z_mm);
 void ggml_cuda_hc_gdn_gated_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int mm_idx, int o = 0);
+// opt-in GGML_CUDA_HCP_OUT_FUSE=1: fuse GDN gated norm or attn gate + Q8_0 output projection + P2P AR push
+bool ggml_cuda_hc_gdn_out_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int mm_idx, int o = 0);
+bool ggml_cuda_hc_attn_out_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int mm_idx);
 // fused tensor-parallel AllReduce (GGML_CUDA_HCP_AR=1): the comm backend defers qualifying AllReduces (2 GPUs, [2560, <=4]
 // f32); each graph evaluation's start decides whether a persistent kernel absorbs it, else runs the exchange right away
 bool ggml_cuda_hcp_ar_defer(const int * dev_ids, int n, ggml_tensor ** tensors, void * const * streams);

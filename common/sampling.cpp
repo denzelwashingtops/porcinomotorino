@@ -121,10 +121,114 @@ struct common_sampler {
 
     llama_token_data_array cur_p;
 
+    int32_t fast_top_k = 0;
+
     void reset() {
         prev.clear();
 
         llama_sampler_reset(chain);
+    }
+
+    bool set_logits_fast(struct llama_context * ctx, int idx, int32_t k) {
+        if (llama_get_sampled_probs_ith(ctx, idx) || llama_get_sampled_logits_ith(ctx, idx)) {
+            return false;
+        }
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr);
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        if (n_vocab <= 0 || k >= n_vocab) {
+            return false;
+        }
+        if (k == 1) {
+            int32_t best_id = 0;
+            float   best_v  = logits[0];
+            int32_t i = 1;
+            for (; i + 64 <= n_vocab; i += 64) {
+                float m = -INFINITY;
+                for (int32_t j = 0; j < 64; ++j) {
+                    const float x = logits[i + j];
+                    m = x > m ? x : m;
+                }
+                if (m > best_v) {
+                    for (int32_t j = 0; j < 64; ++j) {
+                        const float x = logits[i + j];
+                        if (x > best_v) {
+                            best_v  = x;
+                            best_id = i + j;
+                        }
+                    }
+                }
+            }
+            for (; i < n_vocab; ++i) {
+                const float x = logits[i];
+                if (x > best_v) {
+                    best_v  = x;
+                    best_id = i;
+                }
+            }
+            cur.resize(1);
+            cur[0] = llama_token_data{ best_id, best_v, 0.0f };
+            cur_p  = { cur.data(), 1, -1, true };
+            return true;
+        }
+        cur.resize(k);
+        for (int32_t i = 0; i < k; ++i) {
+            cur[i] = llama_token_data{ i, logits[i], 0.0f };
+        }
+        auto less_than = [](const llama_token_data & a, const llama_token_data & b) {
+            return a.logit < b.logit || (a.logit == b.logit && a.id > b.id);
+        };
+        auto sift_down = [&](int32_t pos) {
+            const llama_token_data v = cur[pos];
+            while (true) {
+                const int32_t l = 2 * pos + 1;
+                if (l >= k) {
+                    break;
+                }
+                const int32_t m = (l + 1 < k && less_than(cur[l + 1], cur[l])) ? l + 1 : l;
+                if (!less_than(cur[m], v)) {
+                    break;
+                }
+                cur[pos] = cur[m];
+                pos = m;
+            }
+            cur[pos] = v;
+        };
+        for (int32_t i = k / 2 - 1; i >= 0; --i) {
+            sift_down(i);
+        }
+        float thr = cur[0].logit;
+        int32_t i = k;
+        for (; i + 64 <= n_vocab; i += 64) {
+            float m = -INFINITY;
+            for (int32_t j = 0; j < 64; ++j) {
+                const float x = logits[i + j];
+                m = x > m ? x : m;
+            }
+            if (m > thr) {
+                for (int32_t j = 0; j < 64; ++j) {
+                    const float x = logits[i + j];
+                    if (x > thr) {
+                        cur[0] = llama_token_data{ i + j, x, 0.0f };
+                        sift_down(0);
+                        thr = cur[0].logit;
+                    }
+                }
+            }
+        }
+        for (; i < n_vocab; ++i) {
+            const float x = logits[i];
+            if (x > thr) {
+                cur[0] = llama_token_data{ i, x, 0.0f };
+                sift_down(0);
+                thr = cur[0].logit;
+            }
+        }
+        std::sort(cur.begin(), cur.end(), [](const llama_token_data & a, const llama_token_data & b) {
+            return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+        });
+        cur_p = { cur.data(), cur.size(), -1, true };
+        return true;
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
@@ -323,6 +427,7 @@ struct common_sampler * common_sampler_init(
     }
 
     // logit bias: user biases + model suppress tokens (-INFINITY)
+    bool has_logit_bias = false;
     {
         std::vector<llama_logit_bias> merged = params.logit_bias;
 
@@ -332,7 +437,8 @@ struct common_sampler * common_sampler_init(
             merged.push_back({ suppress[i], -INFINITY });
         }
 
-        if (!merged.empty()) {
+        has_logit_bias = !merged.empty();
+        if (has_logit_bias) {
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
         }
     }
@@ -424,14 +530,61 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
+    // precompute whether direct-logit top-k/argmax is exact (enabled via LLAMA_FAST_SAMPLE=1)
+    int32_t fast_top_k = 0;
+    {
+        const bool no_pen = params.penalty_last_n == 0 ||
+            (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f);
+        const bool no_dry = params.dry_multiplier == 0.0f;
+        const bool no_tns = params.top_n_sigma <= 0.0f;
+        const bool no_typ = params.typ_p >= 1.0f;
+        const bool no_xtc = params.xtc_probability <= 0.0f;
+        if (params.mirostat == 0 && params.n_probs == 0 && !grmr && !rbudget && !has_logit_bias && no_pen && no_dry && no_tns) {
+            bool has_infill_or_ap = false;
+            bool has_temp = false;
+            int32_t first_topk = 0;
+            bool before_topk_ok = true;
+            for (const auto cnstr : params.samplers) {
+                if (cnstr == COMMON_SAMPLER_TYPE_INFILL || cnstr == COMMON_SAMPLER_TYPE_ADAPTIVE_P) {
+                    has_infill_or_ap = true;
+                }
+                if (cnstr == COMMON_SAMPLER_TYPE_TEMPERATURE) {
+                    has_temp = true;
+                }
+                if (first_topk == 0) {
+                    if (cnstr == COMMON_SAMPLER_TYPE_TOP_K) {
+                        if (before_topk_ok && params.top_k > 0 && params.top_k <= 256) {
+                            first_topk = params.top_k;
+                        }
+                    } else if ((cnstr == COMMON_SAMPLER_TYPE_TYPICAL_P && !no_typ) ||
+                               (cnstr == COMMON_SAMPLER_TYPE_TOP_P     && params.top_p < 1.0f) ||
+                               (cnstr == COMMON_SAMPLER_TYPE_MIN_P     && params.min_p > 0.0f) ||
+                               (cnstr == COMMON_SAMPLER_TYPE_XTC       && !no_xtc) ||
+                               cnstr == COMMON_SAMPLER_TYPE_INFILL ||
+                               cnstr == COMMON_SAMPLER_TYPE_ADAPTIVE_P) {
+                        before_topk_ok = false;
+                    }
+                }
+            }
+            if (!has_infill_or_ap) {
+                if (has_temp && params.temp <= 0.0f && params.dynatemp_range <= 0.0f && no_typ && no_xtc) {
+                    fast_top_k = 1;
+                } else if (first_topk > 0) {
+                    fast_top_k = first_topk;
+                }
+            }
+        }
+    }
+
     auto * result = new common_sampler {
-        /* .params  = */ params,
-        /* .grmr    = */ grmr,
-        /* .rbudget = */ rbudget,
-        /* .chain   = */ chain,
-        /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
-        /* .cur     = */ {},
-        /* .cur_p   = */ {},
+        /* .params     = */ params,
+        /* .grmr       = */ grmr,
+        /* .rbudget    = */ rbudget,
+        /* .chain      = */ chain,
+        /* .prev       = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+        /* .cur        = */ {},
+        /* .cur_p      = */ {},
+        /* .fast_top_k = */ fast_top_k,
     };
 
     return result;
@@ -508,13 +661,14 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     return new common_sampler {
-        /* .params  = */ gsmpl->params,
-        /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
-        /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
-        /* .chain   = */ llama_sampler_clone(gsmpl->chain),
-        /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
+        /* .params     = */ gsmpl->params,
+        /* .grmr       = */ llama_sampler_clone(gsmpl->grmr),
+        /* .rbudget    = */ llama_sampler_clone(gsmpl->rbudget),
+        /* .chain      = */ llama_sampler_clone(gsmpl->chain),
+        /* .prev       = */ gsmpl->prev,
+        /* .cur        = */ gsmpl->cur,
+        /* .cur_p      = */ gsmpl->cur_p,
+        /* .fast_top_k = */ gsmpl->fast_top_k,
     };
 }
 
@@ -535,6 +689,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur        = src->cur;
     dst->cur_p      = src->cur_p;
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    dst->fast_top_k = src->fast_top_k;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -604,7 +759,13 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    static const bool fast_sample = [] { const char * e = getenv("LLAMA_FAST_SAMPLE"); return e && atoi(e) != 0; }();
+    const bool used_fast = fast_sample && gsmpl->fast_top_k > 0 && !grmr && !rbudget &&
+        llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+        gsmpl->set_logits_fast(ctx, idx, gsmpl->fast_top_k);
+    if (!used_fast) {
+        gsmpl->set_logits(ctx, idx);
+    }
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.

@@ -3234,3 +3234,328 @@ void ggml_cuda_hcp_ar_graph_begin(ggml_backend_cuda_context & ctx, const ggml_cg
     CUDA_CHECK(cudaGetLastError());
 }
 
+// Fused GDN gated norm / attn gate + Q8_0 output projection + direct P2P push (GGML_CUDA_HCP_OUT_FUSE=1).
+// 60 blocks x 704 threads (11 waves/CU): phase 1 computes q8_1 activations across the grid, grid barrier,
+// phase 2 streams Q8_0 rows (4 lanes/pair, 16 lanes/row, 2x pipelined) and pushes coalesced outputs to peers.
+struct alignas(16) hcp_out_q81 { int qs[8]; float d; float pad; };
+struct hcp_out_q8p { int q0, q1, q2, q3; float dw; };
+
+static __device__ unsigned int g_hcp_out_bar;
+static __device__ unsigned int g_hcp_out_pushcnt;
+static __device__ hcp_out_q81  g_hcp_out_yq[TMAX][128];
+
+static __device__ __forceinline__ float hcp_out_r32_max(float v) {
+    v = fmaxf(v, __shfl_xor(v, 16, 32));
+    v = fmaxf(v, __shfl_xor(v, 8, 32));
+    v = fmaxf(v, __shfl_xor(v, 4, 32));
+    v = fmaxf(v, __shfl_xor(v, 2, 32));
+    v = fmaxf(v, __shfl_xor(v, 1, 32));
+    return v;
+}
+
+static __device__ __forceinline__ float hcp_out_r16_sum(float v) {
+    v += __shfl_xor(v, 8, 16);
+    v += __shfl_xor(v, 4, 16);
+    v += __shfl_xor(v, 2, 16);
+    v += __shfl_xor(v, 1, 16);
+    return v;
+}
+
+static __device__ __forceinline__ float hcp_out_w64_sum(float v) {
+    v += __shfl_xor(v, 32, 64);
+    v += __shfl_xor(v, 16, 64);
+    return hcp_out_r16_sum(v);
+}
+
+static __device__ __forceinline__ void hcp_out_grid_bar() {
+    __asm__ volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    lds_sync();
+    if (threadIdx.x < 64) {
+        unsigned int old;
+        __asm__ volatile("s_atomic_add %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)" : "=s"(old) : "s"(&g_hcp_out_bar), "0"(1u) : "memory");
+        const unsigned int target = (old / NB + 1) * NB;
+        while (true) {
+            unsigned int cur;
+            __asm__ volatile("s_load_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)" : "=s"(cur) : "s"(&g_hcp_out_bar) : "memory");
+            if (cur >= target) { break; }
+            __builtin_amdgcn_s_sleep(0);
+        }
+        __asm__ volatile("buffer_wbinvl1_vol" ::: "memory");
+    }
+    lds_sync();
+}
+
+static __device__ __forceinline__ hcp_out_q8p hcp_out_load_q8p(const int * row_w, int pair_idx, int l4, int lane) {
+    const int off = (l4 & 2) ? (9 + (l4 & 1) * 4) : (l4 * 4);
+    const int * p = row_w + pair_idx * 17 + off;
+    const int w0 = p[0], w1 = p[1], w2 = p[2], w3 = p[3];
+    const int w4 = (l4 < 2) ? p[4] : 0;
+    const int a0 = __builtin_amdgcn_alignbyte(w1, w0, 2);
+    const int a1 = __builtin_amdgcn_alignbyte(w2, w1, 2);
+    const int a2 = __builtin_amdgcn_alignbyte(w3, w2, 2);
+    const int a3 = __builtin_amdgcn_alignbyte(w4, w3, 2);
+    hcp_out_q8p r;
+    r.q0 = (l4 < 2) ? a0 : w0;
+    r.q1 = (l4 < 2) ? a1 : w1;
+    r.q2 = (l4 < 2) ? a2 : w2;
+    r.q3 = (l4 < 2) ? a3 : w3;
+    const int d_raw = (l4 == 0) ? (w0 & 0xFFFF) : ((unsigned int) w4 >> 16);
+    const int d_b0 = __shfl(d_raw, (lane & 60) + 0, 64);
+    const int d_b1 = __shfl(d_raw, (lane & 60) + 1, 64);
+    r.dw = __half2float(__ushort_as_half((unsigned short) ((l4 < 2) ? d_b0 : d_b1)));
+    return r;
+}
+
+static __device__ __forceinline__ float hcp_out_dot(const hcp_out_q8p & w, const hcp_out_q81 & y, int half_in_blk) {
+    const int4 yq = ((const int4 *) y.qs)[half_in_blk];
+    int s = 0;
+    s = __builtin_amdgcn_sdot4(w.q0, yq.x, s, false);
+    s = __builtin_amdgcn_sdot4(w.q1, yq.y, s, false);
+    s = __builtin_amdgcn_sdot4(w.q2, yq.z, s, false);
+    s = __builtin_amdgcn_sdot4(w.q3, yq.w, s, false);
+    return w.dw * y.d * (float) s;
+}
+
+template <int T, int MODE, int CK>
+static __global__ void __launch_bounds__(704) hcp_out_fuse_kernel(
+        const float * __restrict__ x,
+        const float * __restrict__ wn,
+        const float * __restrict__ zg,
+        const char  * __restrict__ W,
+        float       * __restrict__ out,
+        const int K_in, const int DH, const int64_t s1, const int64_t s2, const float eps,
+        const hc_push push) {
+    constexpr int OUT_NT = 704;
+    constexpr int LDS_QB = CK > 0 ? CK / 32 : 128;
+    const int K = CK > 0 ? CK : K_in;
+    const int tid = threadIdx.x, bid = blockIdx.x;
+    const int wave = tid >> 6, lane = tid & 63, l16 = lane & 15, iw = lane >> 4;
+    const int l4 = l16 & 3, p4 = l16 >> 2, blk_in_pair = l4 >> 1, half_in_blk = l4 & 1;
+    const int QB = K >> 5, NP = K >> 6, n_steps = NP >> 2;
+
+    unsigned int push_s = 0;
+    long long pofs = 0;
+    if (push.n) {
+        unsigned int s0;
+        __asm__ volatile("s_load_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)" : "=s"(s0) : "s"(&g_hcp_arseq) : "memory");
+        push_s = s0 + 1;
+        pofs = (long long) (push_s & 1) * push.hs;
+    }
+
+    __shared__ hcp_out_q81 yq[T][LDS_QB];
+    __shared__ float norm_red[5][2];
+    __shared__ alignas(16) float out_lds[T][44];
+
+    if constexpr (MODE == 1) {
+        const int H = CK > 0 ? CK / 128 : DH;
+        const int grp = tid >> 7, k = tid & 127, hw = (tid >> 6) & 1;
+        const int n_heads = T * H;
+        const int hpb = (n_heads + NB - 1) / NB;
+        const int ht = bid * hpb + grp;
+        const bool active = grp < hpb && ht < n_heads;
+        float v = 0.0f, zz = 0.0f;
+        int t_h = 0, h_h = 0;
+        if (active) {
+            t_h = ht / H;
+            h_h = ht - t_h * H;
+            v  = x[t_h * s2 + h_h * s1 + k];
+            zz = zg[(size_t) t_h * K + (size_t) h_h * 128 + k];
+            const float ss64 = hcp_out_w64_sum(v * v);
+            if (lane == 0) { norm_red[grp][hw] = ss64; }
+        }
+        lds_sync();
+        if (active) {
+            const float ss = norm_red[grp][0] + norm_red[grp][1];
+            const float o  = (v * rsqrtf(ss / 128.0f + eps)) * wn[k] * (1.0f / (1.0f + expf(-zz)));
+            const float amax = hcp_out_r32_max(fabsf(o));
+            const float d = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(o / d);
+            const int b = h_h * 4 + (k >> 5), qidx = k & 31;
+            const unsigned int b0 = (unsigned int) (uint8_t) q;
+            const unsigned int b1 = __shfl_down(b0, 1, 32);
+            const unsigned int b2 = __shfl_down(b0, 2, 32);
+            const unsigned int b3 = __shfl_down(b0, 3, 32);
+            if ((qidx & 3) == 0) { g_hcp_out_yq[t_h][b].qs[qidx >> 2] = (int) (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)); }
+            if (qidx == 0) { g_hcp_out_yq[t_h][b].d = __half2float(__float2half(d)); }
+        }
+    } else {
+        const int D = DH;
+        const int total_b = T * QB;
+        const int b0 = bid * total_b / NB, b1 = (bid + 1) * total_b / NB;
+        const int my_b = b0 + (tid >> 5);
+        if (my_b < b1) {
+            const int t = my_b / QB, b = my_b - t * QB, qidx = tid & 31;
+            const int c = b * 32 + qidx;
+            const int h = c / D, d_in = c - h * D;
+            const float gv = zg[t * s2 + h * s1 + d_in];
+            const float o  = x[(size_t) t * K + c] * (1.0f / (1.0f + expf(-gv)));
+            const float amax = hcp_out_r32_max(fabsf(o));
+            const float d = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(o / d);
+            const unsigned int v0 = (unsigned int) (uint8_t) q;
+            const unsigned int v1 = __shfl_down(v0, 1, 32);
+            const unsigned int v2 = __shfl_down(v0, 2, 32);
+            const unsigned int v3 = __shfl_down(v0, 3, 32);
+            if ((qidx & 3) == 0) { g_hcp_out_yq[t][b].qs[qidx >> 2] = (int) (v0 | (v1 << 8) | (v2 << 16) | (v3 << 24)); }
+            if (qidx == 0) { g_hcp_out_yq[t][b].d = __half2float(__float2half(d)); }
+        }
+    }
+    hcp_out_grid_bar();
+
+    const int n_f4 = (QB * (int) sizeof(hcp_out_q81)) / 16;
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float4 * src4 = (const float4 *) &g_hcp_out_yq[t][0];
+        float4 * dst4 = (float4 *) &yq[t][0];
+        for (int i = tid; i < n_f4; i += OUT_NT) { dst4[i] = src4[i]; }
+    }
+    lds_sync();
+
+    // 4-row-aligned block slices (40 or 44 rows/block) enable coalesced float4 local + P2P writes
+    const int e4_0 = bid * (E / 4) / NB, e4_1 = (bid + 1) * (E / 4) / NB, n4 = e4_1 - e4_0;
+    const int e0 = e4_0 * 4, n = n4 * 4;
+    const size_t row_stride = (size_t) NP * 68;
+    const int r = wave * 4 + iw;
+    if (r < n) {
+        const int * row_w = (const int *) (W + (size_t) (e0 + r) * row_stride);
+        float acc[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) { acc[t] = 0.0f; }
+#pragma unroll 1
+        for (int s = 0; s < n_steps; s += 2) {
+            const int pair0 = s * 4 + p4, pair1 = (s + 1) * 4 + p4;
+            const hcp_out_q8p w0 = hcp_out_load_q8p(row_w, pair0, l4, lane);
+            const hcp_out_q8p w1 = hcp_out_load_q8p(row_w, pair1, l4, lane);
+            const int b0 = 2 * pair0 + blk_in_pair, b1 = 2 * pair1 + blk_in_pair;
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                acc[t] += hcp_out_dot(w0, yq[t][b0], half_in_blk) + hcp_out_dot(w1, yq[t][b1], half_in_blk);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float v = hcp_out_r16_sum(acc[t]);
+            if (l16 == 0) { out_lds[t][r] = v; }
+        }
+    }
+    lds_sync();
+
+    if (wave < T && lane < n4) {
+        const int t = wave;
+        const float4 o4 = ((const float4 *) out_lds[t])[lane];
+        ((float4 *) (out + t * E + e0))[lane] = o4;
+#pragma unroll
+        for (int k = 0; k < ARNS; ++k) {
+            if (k < push.n) { ((float4 *) (push.inbox[k] + pofs + t * E + e0))[lane] = o4; }
+        }
+    }
+    if (push.n) {
+        __threadfence_system();
+        __asm__ volatile("s_waitcnt vmcnt(0)" ::: "memory");
+        lds_sync();
+        if (tid == 0) {
+            const unsigned int old = atomicAdd(&g_hcp_out_pushcnt, 1u);
+            if (old % NB == NB - 1) {
+                __threadfence_system();
+                for (int k = 0; k < push.n; ++k) { *(volatile int *) push.flag[k] = (int) push_s; }
+                __threadfence_system();
+                atomicAdd(&g_hcp_arseq, 1u);
+                g_hcp_pushed = 1u;
+            }
+        }
+    }
+}
+
+static int hcp_out_fuse_mode() {
+    static const int m = [] { const char * e = getenv("GGML_CUDA_HCP_OUT_FUSE"); return e ? atoi(e) : 0; }();
+    return m;
+}
+
+static bool hcp_out_fuse_common_ok(int device, const ggml_tensor * mm, int T, int K) {
+    if (hcp_out_fuse_mode() == 0 || T < 1 || T > TMAX || K < 512 || K > 4096 || K % 512 != 0) {
+        return false;
+    }
+    const ggml_cuda_device_info::cuda_device_info & info = ggml_cuda_info().devices[device];
+    if (!GGML_CUDA_CC_IS_GCN(info.cc) || info.nsm != NB || info.physical_share_count != 1) {
+        return false;
+    }
+    const ggml_tensor * W = mm->src[0];
+    return W->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(W) && W->ne[0] == K && W->ne[1] == E &&
+        W->ne[2] == 1 && W->ne[3] == 1 && ((uintptr_t) W->data) % 4 == 0 &&
+        mm->type == GGML_TYPE_F32 && ggml_is_contiguous(mm) && mm->ne[0] == E && mm->ne[1] == T &&
+        mm->ne[2] == 1 && mm->ne[3] == 1 && (mm->flags & GGML_TENSOR_FLAG_COMPUTE);
+}
+
+template <int MODE>
+static void hcp_out_fuse_dispatch(cudaStream_t stream, int T, int K, int DH, int64_t s1, int64_t s2, float eps,
+        const float * x, const float * w, const float * zg, const char * W, float * out, const hc_push & push) {
+    auto run_k = [&](auto tc, auto kc) {
+        constexpr int TT = decltype(tc)::value;
+        constexpr int CK = decltype(kc)::value;
+        hcp_out_fuse_kernel<TT, MODE, CK><<<NB, 704, 0, stream>>>(x, w, zg, W, out, K, DH, s1, s2, eps, push);
+    };
+    if (K == 3072) {
+        if      (T == 1) { run_k(std::integral_constant<int, 1>{}, std::integral_constant<int, 3072>{}); }
+        else if (T == 2) { run_k(std::integral_constant<int, 2>{}, std::integral_constant<int, 3072>{}); }
+        else if (T == 3) { run_k(std::integral_constant<int, 3>{}, std::integral_constant<int, 3072>{}); }
+        else             { run_k(std::integral_constant<int, 4>{}, std::integral_constant<int, 3072>{}); }
+    } else {
+        if      (T == 1) { run_k(std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{}); }
+        else if (T == 2) { run_k(std::integral_constant<int, 2>{}, std::integral_constant<int, 0>{}); }
+        else if (T == 3) { run_k(std::integral_constant<int, 3>{}, std::integral_constant<int, 0>{}); }
+        else             { run_k(std::integral_constant<int, 4>{}, std::integral_constant<int, 0>{}); }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool ggml_cuda_hc_gdn_out_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int mm_idx, int o) {
+    if (mm_idx != i + 6 + o) {
+        return false;
+    }
+    ggml_tensor * const * nd = cgraph->nodes + i;
+    const ggml_tensor * rn = nd[0], * mw = nd[1], * z = nd[2 + o]->src[0], * mg = nd[4 + o], * rs = nd[5 + o];
+    const ggml_tensor * mm = cgraph->nodes[mm_idx];
+    const ggml_tensor * x  = rn->src[0], * w = mw->src[0] == rn ? mw->src[1] : mw->src[0];
+    const int H = (int) x->ne[1], T = (int) x->ne[2], K = H * 128;
+    if (!hcp_out_fuse_common_ok(ctx.device, mm, T, K) ||
+            ggml_node_get_use_count(cgraph, i + 4 + o) != 1 || ggml_node_get_use_count(cgraph, i + 5 + o) != 1 ||
+            ((mg->flags | rs->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    float eps;
+    memcpy(&eps, rn->op_params, sizeof(float));
+    hc_push push = {};
+    if (hcp_out_fuse_mode() == 1 && mm_idx == cgraph->n_nodes - 1) {
+        hcp_ar_push_target(ctx.device, &push);
+    }
+    const int64_t sx1 = x->nb[1] / sizeof(float), sx2 = x->nb[2] / sizeof(float);
+    hcp_out_fuse_dispatch<1>(ctx.stream(), T, K, H, sx1, sx2, eps,
+        (const float *) x->data, (const float *) w->data, (const float *) z->data,
+        (const char *) mm->src[0]->data, (float *) mm->data, push);
+    return true;
+}
+
+bool ggml_cuda_hc_attn_out_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int mm_idx) {
+    if (mm_idx != i + 3) {
+        return false;
+    }
+    ggml_tensor * const * nd = cgraph->nodes + i;
+    const ggml_tensor * gv = nd[0]->src[0], * sg = nd[1], * ml = nd[2];
+    const ggml_tensor * attn = ml->src[0] == sg ? ml->src[1] : ml->src[0];
+    const ggml_tensor * mm = cgraph->nodes[mm_idx];
+    const int D = (int) gv->ne[0], H = (int) gv->ne[1], T = (int) gv->ne[2], K = D * H;
+    if (!hcp_out_fuse_common_ok(ctx.device, mm, T, K) ||
+            ggml_node_get_use_count(cgraph, i + 2) != 1 || (ml->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    hc_push push = {};
+    if (hcp_out_fuse_mode() == 1 && mm_idx == cgraph->n_nodes - 1) {
+        hcp_ar_push_target(ctx.device, &push);
+    }
+    const int64_t g_s1 = gv->nb[1] / sizeof(float), g_s2 = gv->nb[2] / sizeof(float);
+    hcp_out_fuse_dispatch<2>(ctx.stream(), T, K, D, g_s1, g_s2, 0.0f,
+        (const float *) attn->data, nullptr, (const float *) gv->data,
+        (const char *) mm->src[0]->data, (float *) mm->data, push);
+    return true;
+}
+
