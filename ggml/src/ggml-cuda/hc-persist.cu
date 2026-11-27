@@ -13,6 +13,7 @@
 #include "hc-persist.cuh"
 #include "unary.cuh"
 #include "hc-dec.cuh"
+#include "moe-iq.cuh"
 #include <map>
 #include <string>
 
@@ -139,20 +140,28 @@ __device__ __forceinline__ float hcp_ar_sum(float own, const float * in, int ns,
 constexpr int NUMAX = 16;             // max experts per token
 constexpr int FFRMAX = 640;           // max expert rows (gate/up) on this device
 __device__ float        g_hcp_mh[TMAX*NUMAX][FFRMAX];  // silu(gate)*up of the selected experts, [token*nused + slot][row]
+__device__ unsigned int g_hcp_gu_work;                 // dynamic wave work counter for IQ gate/up (T > 1)
+__device__ unsigned int g_hcp_early_work[HCP_EARLY_Q8]; // dynamic wave work counters for native quantized early matvecs
 struct hc_moe {
     const char * w_gate, * w_up;   // q4_K [512][ffr][2560]
     const char * w_down;           // q5_1 or q8_0 [512][2560][ffr]
     long long    sg, su, sd, rd;   // bytes per expert (gate, up, down), bytes per down row
     int          ffr;              // rows per expert (gate/up) = down K
-    int          dq8;              // down is q8_0 (else q5_1)
+    int          dq8;              // down type: 0 q5_1, 1 q8_0; IQ: DQ_IQ4_NL, DQ_Q2_0
     int          nused;            // selected experts per token
     float        clamp;            // weight sum clamp (norm)
     float      * out;              // FFN output [T][2560]
     int          on;
     int          dedup;            // T > 1: share each distinct expert's weight reads between its tokens
-    int          gq5;              // gate / up type: 0 q4_K, 1 q5_K, 2 q8_0
+    int          gq5;              // gate / up type: 0 q4_K, 1 q5_K, 2 q8_0; IQ: GQ_IQ2_S .. GQ_IQ4_XS
     hc_push      push;             // fused AllReduce: the peers' inbox slots for this GPU (push.n == 0: none)
 };
+
+constexpr int GQ_IQ2_S = 3, GQ_IQ3_XXS = 4, GQ_IQ3_S = 5, GQ_IQ4_XS = 6;
+constexpr int DQ_IQ4_NL = 2, DQ_Q2_0 = 3;
+// early matrix type codes packed in the high byte of hc_early::rows[m] (0 keeps the q8_0 layout unchanged)
+constexpr int HCP_ETY_Q8_0 = 0, HCP_ETY_Q4_K = 1, HCP_ETY_Q5_K = 2, HCP_ETY_Q6_K = 3, HCP_ETY_IQ4_XS = 4, HCP_ETY_BF16 = 5;
+static_assert(sizeof(q81) == sizeof(block_q8_1), "q81 must match block_q8_1 layout");
 
 struct hc_ffn {
     const float * w_logits;  // router [512][2560] f32
@@ -305,6 +314,11 @@ __device__ __forceinline__ uint32_t moe_wave_reduce(uint32_t v) {
 template <int ctrl>
 __device__ __forceinline__ float dppf(const float v) {
     return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xF, 0xF, false));
+}
+__device__ __forceinline__ float row4_sum(float v) {
+    v += dppf<0xB1>(v);    // quad_perm [1,0,3,2]
+    v += dppf<0x4E>(v);    // quad_perm [2,3,0,1]
+    return v;
 }
 __device__ __forceinline__ float row8_sum(float v) {
     v += dppf<0xB1>(v);    // quad_perm [1,0,3,2]
@@ -480,7 +494,330 @@ __device__ __forceinline__ void moe_quant4(const float4 v, q81 & b, const int su
     if (sub == 0) { b.ds = make_half2(d, sum); }
 }
 
-template <int T, bool POST, bool STASH, bool INJ, bool AR4>
+template <ggml_type TY, int T>
+static __device__ __forceinline__ void hcp_iq_down_dot(const moe_iq_raw & wv, const block_q8_1 * __restrict__ dq,
+        const int kb, const int NBK, const int NU, const int nq, const int * __restrict__ d_ent_row,
+        const int * __restrict__ d_tok_row, const float (*sel_w)[NUMAX], float acc[T]) {
+    const float dw = __half2float(__ushort_as_half(wv.d));
+    if constexpr (TY == GGML_TYPE_IQ4_NL) {
+        int2 v[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            v[k] = get_int_from_table_16((int) (k == 0 ? wv.a : k == 1 ? wv.b : k == 2 ? wv.c : wv.e), kvalues_iq4nl);
+        }
+        if constexpr (T == 1) {
+            (void) nq; (void) NU; (void) d_tok_row;
+            const int ent = __builtin_amdgcn_readfirstlane(d_ent_row[0]);
+            const block_q8_1 * yb = dq + ent*NBK + kb;
+            const int * yq = (const int *) yb->qs;
+            int s = 0;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                s = ggml_cuda_dp4a(v[k].y, yq[k + 4], ggml_cuda_dp4a(v[k].x, yq[k], s));
+            }
+            acc[0] += sel_w[0][ent]*(dw*__low2float(yb->ds)*(float) s);
+        } else {
+#pragma unroll 1
+            for (int q = 0; q < nq; ++q) {
+                const int ent = __builtin_amdgcn_readfirstlane(d_ent_row[q]);
+                const int tq  = __builtin_amdgcn_readfirstlane(d_tok_row[q]);
+                const block_q8_1 * yb = dq + ent*NBK + kb;
+                const int * yq = (const int *) yb->qs;
+                int s = 0;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    s = ggml_cuda_dp4a(v[k].y, yq[k + 4], ggml_cuda_dp4a(v[k].x, yq[k], s));
+                }
+                const float val = sel_w[tq][ent - tq*NU]*(dw*__low2float(yb->ds)*(float) s);
+#pragma unroll
+                for (int t = 0; t < T; ++t) { acc[t] += t == tq ? val : 0.0f; }
+            }
+        }
+    } else {
+        static_assert(TY == GGML_TYPE_Q2_0, "unsupported down type");
+        int vx[8];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qq = (k < 2 ? wv.a : wv.b) >> (16*(k & 1));
+            vx[2*k]     = moe_q20_x4(qq & 0xFF);
+            vx[2*k + 1] = moe_q20_x4((qq >> 8) & 0xFF);
+        }
+        if constexpr (T == 1) {
+            (void) nq; (void) NU; (void) d_tok_row;
+            const int ent = __builtin_amdgcn_readfirstlane(d_ent_row[0]);
+            const block_q8_1 * yb = dq + ent*NBK + kb;
+            const int * yq = (const int *) yb->qs;
+            int s = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                s = ggml_cuda_dp4a(vx[k], yq[k], s);
+            }
+            acc[0] += sel_w[0][ent]*(dw*__low2float(yb->ds)*(float) s);
+        } else {
+#pragma unroll 1
+            for (int q = 0; q < nq; ++q) {
+                const int ent = __builtin_amdgcn_readfirstlane(d_ent_row[q]);
+                const int tq  = __builtin_amdgcn_readfirstlane(d_tok_row[q]);
+                const block_q8_1 * yb = dq + ent*NBK + kb;
+                const int * yq = (const int *) yb->qs;
+                int s = 0;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    s = ggml_cuda_dp4a(vx[k], yq[k], s);
+                }
+                const float val = sel_w[tq][ent - tq*NU]*(dw*__low2float(yb->ds)*(float) s);
+#pragma unroll
+                for (int t = 0; t < T; ++t) { acc[t] += t == tq ? val : 0.0f; }
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ int hcp_wave_next(unsigned int * wp, const int lane) {
+    int it = 0;
+    if (lane == 0) { it = (int) atomicAdd(wp, 1u); }
+    return __builtin_amdgcn_readlane(it, 0);
+}
+
+// sign-extend 6-bit value in [0..63] minus 32 for 4 packed bytes
+static __device__ __forceinline__ int hcp_q6k_sub32(const uint32_t v) {
+    const uint32_t vx = v ^ 0x20202020u;
+    const uint32_t sb = vx & 0x20202020u;
+    return (int) (vx | (sb << 1) | (sb << 2));
+}
+
+template <int T>
+static __device__ __forceinline__ void hcp_early_q6k(const char * __restrict__ W, float * __restrict__ O, const int rows,
+        const q81 (*xqk)[80], unsigned int * wp, const int lane) {
+    // prevent LICM from hoisting per-type lane offsets out of the matrix loop and spilling
+    int ln = lane;
+    __asm__ volatile("" : "+v"(ln));
+    const int nwi = (rows + 3)/4;
+    const int l16 = ln & 15, ii = l16 & 7, sb0 = l16 >> 3;
+    const int half_sb = ii >> 2, hi32 = (ii >> 1) & 1, is = ii & 1;
+    const int sc_off = 192 + 8*half_sb + 2*hi32 + is, ql_off = 16*ii, qh_off = 128 + 32*half_sb + 16*is;
+    const int xk_lo = 4*half_sb + hi32, xk_hi = xk_lo + 2, hsh_lo = 2*hi32, hsh_hi = hsh_lo + 4;
+#pragma unroll 1
+    for (int it = hcp_wave_next(wp, ln); it < nwi; it = hcp_wave_next(wp, ln)) {
+        const int r = it*4 + (ln >> 4);
+        if (r < rows) {
+            const char * rowp = W + (size_t) r*(10*sizeof(block_q6_K));
+            float acc[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) { acc[t] = 0.0f; }
+#pragma unroll 1
+            for (int k = 0; k < 5; ++k) {
+                const int sb = sb0 + 2*k;
+                const char * b = rowp + sb*sizeof(block_q6_K);
+                uint32_t ql[4], qh[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    ql[j] = moe_iq_u16x2(b + ql_off + 4*j);
+                    qh[j] = moe_iq_u16x2(b + qh_off + 4*j);
+                }
+                const int sc0 = (int) (*(const int8_t *) (b + sc_off));
+                const int sc1 = (int) (*(const int8_t *) (b + sc_off + 4));
+                const float d = __half2float(__ushort_as_half(*(const uint16_t *) (b + 208)));
+                int v_lo[4], v_hi[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    v_lo[j] = hcp_q6k_sub32((ql[j] & 0x0F0F0F0Fu) | (((qh[j] >> hsh_lo) & 0x03030303u) << 4));
+                    v_hi[j] = hcp_q6k_sub32(((ql[j] >> 4) & 0x0F0F0F0Fu) | (((qh[j] >> hsh_hi) & 0x03030303u) << 4));
+                }
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const q81 & xa = xqk[t][8*sb + xk_lo], & xb = xqk[t][8*sb + xk_hi];
+                    int dA = 0, dB = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        dA = __builtin_amdgcn_sdot4(v_lo[j], xa.qs[4*is + j], dA, false);
+                        dB = __builtin_amdgcn_sdot4(v_hi[j], xb.qs[4*is + j], dB, false);
+                    }
+                    acc[t] += d*(__low2float(xa.ds)*(float) (dA*sc0) + __low2float(xb.ds)*(float) (dB*sc1));
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float v = row16_sum(acc[t]);
+                if (l16 == 0) { O[t*rows + r] = v; }
+            }
+        }
+    }
+}
+
+template <bool Q5, int T>
+static __device__ __forceinline__ void hcp_early_q45k(const char * __restrict__ W, float * __restrict__ O, const int rows,
+        const q81 (*xqk)[80], unsigned int * wp, const int lane) {
+    int ln = lane;
+    __asm__ volatile("" : "+v"(ln));
+    constexpr int SB = Q5 ? 176 : 144, QS = Q5 ? 48 : 16;
+    const int nwi = (rows + 3)/4;
+    const int l16 = ln & 15, ii = l16 & 7, sb0 = l16 >> 3, p = ii >> 1, h = ii & 1;
+#pragma unroll 1
+    for (int it = hcp_wave_next(wp, ln); it < nwi; it = hcp_wave_next(wp, ln)) {
+        const int r = it*4 + (ln >> 4);
+        if (r < rows) {
+            const char * rowp = W + (size_t) r*(10*SB);
+            float acc[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) { acc[t] = 0.0f; }
+#pragma unroll 1
+            for (int k = 0; k < 5; ++k) {
+                const int sb = sb0 + 2*k;
+                const char * b = rowp + sb*SB;
+                const int4 hd = *(const int4 *) b;
+                const int4 qv = *(const int4 *) (b + QS + 16*ii);
+                const int4 qh = Q5 ? *(const int4 *) (b + 16 + 16*h) : make_int4(0, 0, 0, 0);
+                int scA, mA, scB, mB;
+                moe_q4k_sm(hd.y, hd.z, hd.w, p, scA, mA, scB, mB);
+                const float2 dm = __half22float2(__builtin_bit_cast(half2, hd.x));
+                const int q[4] = { qv.x, qv.y, qv.z, qv.w }, hb[4] = { qh.x, qh.y, qh.z, qh.w };
+                int lo[4], hi[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    lo[j] = q[j] & 0x0F0F0F0F;
+                    hi[j] = (q[j] >> 4) & 0x0F0F0F0F;
+                    if constexpr (Q5) {
+                        lo[j] |= ((hb[j] >> (2*p)) & 0x01010101) << 4;
+                        hi[j] |= ((hb[j] >> (2*p + 1)) & 0x01010101) << 4;
+                    }
+                }
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const q81 & xa = xqk[t][8*sb + 2*p], & xb = xqk[t][8*sb + 2*p + 1];
+                    int dA = 0, dB = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        dA = __builtin_amdgcn_sdot4(lo[j], xa.qs[4*h + j], dA, false);
+                        dB = __builtin_amdgcn_sdot4(hi[j], xb.qs[4*h + j], dB, false);
+                    }
+                    const float2 dsa = __half22float2(xa.ds), dsb = __half22float2(xb.ds);
+                    float v = dm.x*(dsa.x*(float) (dA*scA) + dsb.x*(float) (dB*scB));
+                    if (h == 0) { v -= dm.y*(dsa.y*(float) mA + dsb.y*(float) mB); }
+                    acc[t] += v;
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float v = row16_sum(acc[t]);
+                if (l16 == 0) { O[t*rows + r] = v; }
+            }
+        }
+    }
+}
+
+template <int T>
+static __device__ __forceinline__ void hcp_early_iq4xs(const char * __restrict__ W, float * __restrict__ O, const int rows,
+        const q81 (*xqk)[80], unsigned int * wp, const int lane) {
+    int ln = lane;
+    __asm__ volatile("" : "+v"(ln));
+    const int nwi = (rows + 3)/4;
+    const int l16 = ln & 15;
+#pragma unroll 1
+    for (int it = hcp_wave_next(wp, ln); it < nwi; it = hcp_wave_next(wp, ln)) {
+        const int r = it*4 + (ln >> 4);
+        if (r < rows) {
+            const char * rowp = W + (size_t) r*(10*sizeof(block_iq4_xs));
+            float acc[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) { acc[t] = 0.0f; }
+#pragma unroll 1
+            for (int k = 0; k < 5; ++k) {
+                const int idx = l16 + 16*k;
+                const moe_iq_raw rw = moe_iq_load<GGML_TYPE_IQ4_XS>(rowp, idx);
+                const float d = __half2float(__ushort_as_half(rw.d));
+                const int2 v0 = get_int_from_table_16((int) rw.a, kvalues_iq4nl);
+                const int2 v1 = get_int_from_table_16((int) rw.b, kvalues_iq4nl);
+                const int2 v2 = get_int_from_table_16((int) rw.c, kvalues_iq4nl);
+                const int2 v3 = get_int_from_table_16((int) rw.e, kvalues_iq4nl);
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const q81 & xb = xqk[t][idx];
+                    int s = 0;
+                    s = ggml_cuda_dp4a(v0.y, xb.qs[4], ggml_cuda_dp4a(v0.x, xb.qs[0], s));
+                    s = ggml_cuda_dp4a(v1.y, xb.qs[5], ggml_cuda_dp4a(v1.x, xb.qs[1], s));
+                    s = ggml_cuda_dp4a(v2.y, xb.qs[6], ggml_cuda_dp4a(v2.x, xb.qs[2], s));
+                    s = ggml_cuda_dp4a(v3.y, xb.qs[7], ggml_cuda_dp4a(v3.x, xb.qs[3], s));
+                    acc[t] += d*__low2float(xb.ds)*(float) (rw.s*s);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float v = row16_sum(acc[t]);
+                if (l16 == 0) { O[t*rows + r] = v; }
+            }
+        }
+    }
+}
+
+template <int T, bool MIX_LDS>
+static __device__ __forceinline__ void hcp_early_bf16(const char * __restrict__ W, float * __restrict__ O, const int rows,
+        const float4 * mixl, const float4 * __restrict__ mixed4, unsigned int * wp, const int lane) {
+    int ln = lane;
+    __asm__ volatile("" : "+v"(ln));
+#pragma unroll 1
+    for (int r = hcp_wave_next(wp, ln); r < rows; r = hcp_wave_next(wp, ln)) {
+        const uint4 * w8 = (const uint4 *) (W + (size_t) r*(E*2));
+        float acc[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) { acc[t] = 0.0f; }
+#pragma unroll 1
+        for (int k = 0; k < 5; ++k) {
+            const int p = ln + 64*k;
+            const uint4 q = w8[p];
+            const float f0 = __uint_as_float(q.x << 16), f1 = __uint_as_float(q.x & 0xFFFF0000u);
+            const float f2 = __uint_as_float(q.y << 16), f3 = __uint_as_float(q.y & 0xFFFF0000u);
+            const float f4 = __uint_as_float(q.z << 16), f5 = __uint_as_float(q.z & 0xFFFF0000u);
+            const float f6 = __uint_as_float(q.w << 16), f7 = __uint_as_float(q.w & 0xFFFF0000u);
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float4 * m4 = MIX_LDS ? (mixl + t*(E/4)) : (mixed4 + t*(E/4));
+                const float4 a = m4[2*p], b = m4[2*p + 1];
+                acc[t] += f0*a.x + f1*a.y + f2*a.z + f3*a.w + f4*b.x + f5*b.y + f6*b.z + f7*b.w;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float v = wave_sum_f(acc[t]);
+            if (ln == 0) { O[t*rows + r] = v; }
+        }
+    }
+}
+
+template <int T>
+static __device__ __forceinline__ void hcp_early_q8(const char * __restrict__ W, float * __restrict__ O, const int rows,
+        const q81 (*xqk)[80], unsigned int * wp, const int lane) {
+    int ln = lane;
+    __asm__ volatile("" : "+v"(ln));
+    const int nwi = (rows + 7)/8;
+    const int l8 = ln & 7;
+#pragma unroll 1
+    for (int it = hcp_wave_next(wp, ln); it < nwi; it = hcp_wave_next(wp, ln)) {
+        const int r = it*8 + (ln >> 3);
+        if (r < rows) {
+            const int * wrow = (const int *) (W + (size_t) r*(E/32*34));
+            float acc[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) { acc[t] = 0.0f; }
+#pragma unroll 1
+            for (int k = 0; k < 5; ++k) {
+                const int p = l8 + 8*k;
+                int w[17];
+#pragma unroll
+                for (int q = 0; q < 17; ++q) { w[q] = wrow[17*p + q]; }
+#pragma unroll
+                for (int t = 0; t < T; ++t) { acc[t] += pair_dot(w, xqk[t][2*p], xqk[t][2*p + 1]); }
+            }
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const float v = row8_sum(acc[t]);
+                if (l8 == 0) { O[t*rows + r] = v; }
+            }
+        }
+    }
+}
+
+template <int T, bool POST, bool STASH, bool INJ, bool AR4, bool IQ>
 __launch_bounds__(NT)
 #if HCP_NT == 512
 __attribute__((amdgpu_waves_per_eu(1, 2)))
@@ -712,6 +1049,9 @@ __global__ void hc_persist_kernel(const hc_src src_in, const float * __restrict_
         long long * o = (long long *) &g_hcp_acc[ep ^ 1];
         for (int i = tid; i < (int) (sizeof(acc_t)/8); i += NT) { o[i] = 0; }
         if (tid < TMAX*HC) { (&g_hcp_inj[ep ^ 1][0][0])[tid] = 0; }
+        if constexpr (IQ) {
+            if (tid < HCP_EARLY_Q8) { g_hcp_early_work[tid] = 0; }
+        }
     }
     lds_sync();
     if (INJ && tid < T*HC) {
@@ -772,10 +1112,38 @@ __global__ void hc_persist_kernel(const hc_src src_in, const float * __restrict_
                                                     // except within an ulp of a .5 boundary)
         q.x = roundf(v.x*id); q.y = roundf(v.y*id); q.z = roundf(v.z*id); q.w = roundf(v.w*id);
         xqk[t][j/8].qs[j % 8] = *(int *) &q;
-        if (j % 8 == 0) { xqk[t][j/8].ds = make_half2(d, 0.0f); }
+        if constexpr (IQ) {
+            const float sum = row8_sum(v.x + v.y + v.z + v.w);
+            if (j % 8 == 0) { xqk[t][j/8].ds = make_half2(d, sum); }
+        } else {
+            if (j % 8 == 0) { xqk[t][j/8].ds = make_half2(d, 0.0f); }
+        }
     }
     lds_sync();
     if (early.nq > 0) {
+        if constexpr (IQ) {
+            // type switch outside each matrix loop avoids cross-type register spills; dynamic wave counters overlap matrices
+            for (int m = 0; m < early.nq; ++m) {
+                const int rows = early.rows[m] & 0x00FFFFFF;
+                const int ty   = early.rows[m] >> 24;
+                const char * const W = early.w[m];
+                float * const O = early.out[m];
+                unsigned int * const wp = &g_hcp_early_work[m];
+                if (ty == HCP_ETY_Q6_K) {
+                    hcp_early_q6k<T>(W, O, rows, xqk, wp, lane);
+                } else if (ty == HCP_ETY_Q5_K) {
+                    hcp_early_q45k<true, T>(W, O, rows, xqk, wp, lane);
+                } else if (ty == HCP_ETY_Q4_K) {
+                    hcp_early_q45k<false, T>(W, O, rows, xqk, wp, lane);
+                } else if (ty == HCP_ETY_IQ4_XS) {
+                    hcp_early_iq4xs<T>(W, O, rows, xqk, wp, lane);
+                } else if (ty == HCP_ETY_BF16) {
+                    hcp_early_bf16<T, MIX_LDS>(W, O, rows, mixl, (const float4 *) mixed, wp, lane);
+                } else {
+                    hcp_early_q8<T>(W, O, rows, xqk, wp, lane);
+                }
+            }
+        } else {
         // early q8_0 matrices: this block's share of all their rows. The first NT/8 rows take 8 lanes each (5 block pairs
         // per lane, one round); rows beyond that take a whole wave each (one pair per lane), so the leftover rows cost one
         // load deep instead of a second 5-deep round
@@ -820,6 +1188,7 @@ __global__ void hc_persist_kernel(const hc_src src_in, const float * __restrict_
                 v = wave_sum_f(v);
                 if (lane == 0) { early.out[m][t*early.rows[m] + r] = v; }
             }
+        }
         }
     }
     HTS(14)
@@ -922,6 +1291,36 @@ __global__ void hc_persist_kernel(const hc_src src_in, const float * __restrict_
             for (int j = 0; j < NR/64; ++j) { lg[j] = ffn.logits[wu_*NR + lane + 64*j]; }
             moe_topk_wave(lg, NU, mo.clamp, lane, sel_e[wu_], sel_w[wu_]);
             HTS(11)
+        } else if constexpr (IQ) {
+            // stage i-quant grid and sign tables in the free arena on idle waves T..15 in parallel with top-k
+            static_assert(sizeof(arena) >= (1024 + 256)*sizeof(uint2), "arena must hold iq2_s tables");
+            uint2    * const g2 = (uint2 *) arena;
+            uint32_t * const g3 = (uint32_t *) arena;
+            uint2    * const sg = (uint2 *) (arena + 1024*sizeof(uint2));
+            const int tid_t = tid - T*64, nt_t = NT - T*64;
+            if (mo.gq5 == GQ_IQ2_S) {
+                for (int i = tid_t; i < 1024; i += nt_t) {
+                    const uint64_t g = iq2s_grid[i];
+                    g2[i] = make_uint2((uint32_t) g, (uint32_t) (g >> 32));
+                }
+            } else if (mo.gq5 == GQ_IQ3_S) {
+                for (int i = tid_t; i < 512; i += nt_t) { g3[i] = iq3s_grid[i]; }
+            } else if (mo.gq5 == GQ_IQ3_XXS) {
+                for (int i = tid_t; i < 256; i += nt_t) { g3[i] = iq3xxs_grid[i]; }
+            }
+            if (mo.gq5 != GQ_IQ4_XS) {
+                const int nsg = mo.gq5 == GQ_IQ3_XXS ? 128 : 256;
+                for (int i = tid_t; i < nsg; i += nt_t) {
+                    const uint32_t s = mo.gq5 == GQ_IQ3_XXS ? ksigns_iq2xs[i] : i;
+                    uint32_t lo = 0, hi = 0;
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        lo |= ((s >> b)       & 1u) ? (0xFFu << (8*b)) : 0u;
+                        hi |= ((s >> (b + 4)) & 1u) ? (0xFFu << (8*b)) : 0u;
+                    }
+                    sg[i] = make_uint2(lo, hi);
+                }
+            }
         }
         lds_sync();
         // distinct experts over the call's T*NU picks (wave 0, identical in every block): entry i = t*NU + slot;
@@ -942,15 +1341,23 @@ __global__ void hc_persist_kernel(const hc_src src_in, const float * __restrict_
             const int fj = __ffsll((unsigned long long) same) - 1;               // first entry of my expert
             const int di = __popcll(fm & ((1ull << fj) - 1));                   // its distinct index
             const int k  = __popcll(same & lt);                                 // my rank among its users
-            // position in the expert-grouped entry list: the entries of experts that appear earlier, then my rank
-            int before = 0;
-            for (int j = 0; j < ne; ++j) { before += __builtin_amdgcn_readlane(fj, j) < fj ? 1 : 0; }
-            if (lane < ne) {
-                f_ent[before + k] = lane;
-                f_tok[before + k] = lane / NU;
-                d_ent[di][k] = lane;
-                d_tok[di][k] = lane / NU;
-                if (first) { d_ex[di] = x; d_n[di] = __popcll(same); }
+            if constexpr (!IQ) {
+                // position in the expert-grouped entry list: the entries of experts that appear earlier, then my rank
+                int before = 0;
+                for (int j = 0; j < ne; ++j) { before += __builtin_amdgcn_readlane(fj, j) < fj ? 1 : 0; }
+                if (lane < ne) {
+                    f_ent[before + k] = lane;
+                    f_tok[before + k] = lane / NU;
+                    d_ent[di][k] = lane;
+                    d_tok[di][k] = lane / NU;
+                    if (first) { d_ex[di] = x; d_n[di] = __popcll(same); }
+                }
+            } else {
+                if (lane < ne) {
+                    d_ent[di][k] = lane;
+                    d_tok[di][k] = lane / NU;
+                    if (first) { d_ex[di] = x; d_n[di] = __popcll(same); }
+                }
             }
             if (lane == 0) { d_cnt = __popcll(fm); }
         }
@@ -959,7 +1366,153 @@ __global__ void hc_persist_kernel(const hc_src src_in, const float * __restrict_
         HTS(8)
         // gate / up: a wave takes 4 consecutive rows of one (token, slot) entry (16 lanes per row, the expert
         // wave-uniform; per entry rather than per distinct expert keeps the waves balanced); xqk holds q8(mixed)
-        {
+        if constexpr (IQ) {
+            // type branch outside the outer loop prevents LICM from hoisting cross-type offsets and spilling
+            const uint2    * const g2 = (const uint2 *) arena;
+            const uint32_t * const g3 = (const uint32_t *) arena;
+            const uint2    * const sg = (const uint2 *) (arena + 1024*sizeof(uint2));
+            const block_q8_1 (* const xqb)[80] = (const block_q8_1 (*)[80]) xqk;
+            const int l16 = lane % 16;
+            const int gw = bid*(NT/64) + wu_;
+            // local pointers avoid capturing device globals in lambdas (keeps .local linkage for IQ=false)
+            float * const mh_flat = &g_hcp_mh[0][0];
+            unsigned int * const gu_work = &g_hcp_gu_work;
+            // 4 rows/wave with sequential gate then up; T > 1 uses wave-level dynamic scheduling to remove ND cliffs
+            const auto iq_gu_4row = [&](auto tc) {
+                constexpr ggml_type TY = decltype(tc)::value;
+                constexpr int RB = (E/QK_K)*(int) (TY == GGML_TYPE_IQ2_S ? sizeof(block_iq2_s) :
+                                                   TY == GGML_TYPE_IQ3_XXS ? sizeof(block_iq3_xxs) : sizeof(block_iq4_xs));
+                const int rpe = ffr/4;
+                const int nwi = ND*rpe;
+                auto run_item = [&](const int d, const int r4) {
+                    const int ex = __builtin_amdgcn_readfirstlane(d_ex[d]);
+                    const int nq = __builtin_amdgcn_readfirstlane(d_n[d]);
+                    int tok[T];
+#pragma unroll
+                    for (int q = 0; q < T; ++q) {
+                        tok[q] = (T > 1 && q < nq) ? __builtin_amdgcn_readfirstlane(d_tok[d][q]) : 0;
+                    }
+                    const int r  = 4*r4 + lane/16;
+                    const char * rg_ = mo.w_gate + ex*mo.sg + (long long) r*RB;
+                    const char * ru  = mo.w_up   + ex*mo.su + (long long) r*RB;
+                    float gg[T], uu[T];
+#pragma unroll
+                    for (int q = 0; q < T; ++q) { gg[q] = 0.0f; uu[q] = 0.0f; }
+#pragma unroll 1
+                    for (int k = 0; k < 5; ++k) {
+                        const int idx = l16 + 16*k;
+                        const moe_iq_raw ig = moe_iq_load<TY>(rg_, idx);
+                        moe_iq_dot_multi<TY, T>(ig, xqb, idx, g2, g3, sg, nq, tok, gg);
+                        const moe_iq_raw iu = moe_iq_load<TY>(ru, idx);
+                        moe_iq_dot_multi<TY, T>(iu, xqb, idx, g2, g3, sg, nq, tok, uu);
+                    }
+#pragma unroll
+                    for (int q = 0; q < T; ++q) {
+                        if (q < nq) {
+                            const float g = row16_sum(gg[q]);
+                            const float u = row16_sum(uu[q]);
+                            if (l16 == 0) {
+                                const int ent = __builtin_amdgcn_readfirstlane(d_ent[d][q]);
+                                mh_flat[ent*ffr + r] = g/(1.0f + expf(-g))*u;
+                            }
+                        }
+                    }
+                };
+                if constexpr (T == 1) {
+                    int d = 0, r4 = gw;
+                    while (r4 >= rpe && d < ND) { r4 -= rpe; ++d; }
+#pragma unroll 1
+                    for (int it = gw; it < nwi; it += NB*(NT/64)) {
+                        run_item(d, r4);
+                        r4 += NB*(NT/64);
+                        while (r4 >= rpe) { r4 -= rpe; ++d; }
+                    }
+                } else {
+#pragma unroll 1
+                    while (true) {
+                        int it = 0;
+                        if (lane == 0) { it = (int) atomicAdd(gu_work, 1u); }
+                        it = __builtin_amdgcn_readfirstlane(it);
+                        if (it >= nwi) { break; }
+                        int d, r4;
+                        if (rpe == 96) { d = it / 96; r4 = it % 96; }
+                        else if (rpe == 64) { d = it >> 6; r4 = it & 63; }
+                        else { d = it / rpe; r4 = it % rpe; }
+                        run_item(d, r4);
+                    }
+                }
+            };
+            if (mo.gq5 == GQ_IQ2_S) {
+                iq_gu_4row(std::integral_constant<ggml_type, GGML_TYPE_IQ2_S>{});
+            } else if (mo.gq5 == GQ_IQ3_XXS) {
+                iq_gu_4row(std::integral_constant<ggml_type, GGML_TYPE_IQ3_XXS>{});
+            } else if (mo.gq5 == GQ_IQ3_S) {
+                // iq3_s uses 2 rows/wave (gate on lanes 0..15/32..47, up on 16..31/48..63) to stay within 64 VGPRs without spills
+                constexpr int RB = (E/QK_K)*(int) sizeof(block_iq3_s);
+                const int rpe = ffr/2;
+                const int nwi = ND*rpe;
+                const int is_up = (lane >> 4) & 1;
+                const int r_in_w = lane >> 5;
+                const char * const wbase = is_up ? mo.w_up : mo.w_gate;
+                const long long wstr = is_up ? mo.su : mo.sg;
+                auto run_item2 = [&](const int d, const int r2) {
+                    const int ex = __builtin_amdgcn_readfirstlane(d_ex[d]);
+                    const int nq = __builtin_amdgcn_readfirstlane(d_n[d]);
+                    int tok[T];
+#pragma unroll
+                    for (int q = 0; q < T; ++q) {
+                        tok[q] = (T > 1 && q < nq) ? __builtin_amdgcn_readfirstlane(d_tok[d][q]) : 0;
+                    }
+                    const int r  = 2*r2 + r_in_w;
+                    const char * rw = wbase + ex*wstr + (long long) r*RB;
+                    float acc[T];
+#pragma unroll
+                    for (int q = 0; q < T; ++q) { acc[q] = 0.0f; }
+#pragma unroll 1
+                    for (int k = 0; k < 5; ++k) {
+                        const int idx = l16 + 16*k;
+                        const moe_iq_raw iw = moe_iq_load<GGML_TYPE_IQ3_S>(rw, idx);
+                        moe_iq_dot_multi<GGML_TYPE_IQ3_S, T>(iw, xqb, idx, g2, g3, sg, nq, tok, acc);
+                    }
+#pragma unroll
+                    for (int q = 0; q < T; ++q) {
+                        if (q < nq) {
+                            const float v = row16_sum(acc[q]);
+                            const float u = __shfl_xor(v, 16, 32);
+                            if (l16 == 0 && !is_up) {
+                                const int ent = __builtin_amdgcn_readfirstlane(d_ent[d][q]);
+                                mh_flat[ent*ffr + r] = v/(1.0f + expf(-v))*u;
+                            }
+                        }
+                    }
+                };
+                if constexpr (T == 1) {
+                    int d = 0, r2 = gw;
+                    while (r2 >= rpe && d < ND) { r2 -= rpe; ++d; }
+#pragma unroll 1
+                    for (int it = gw; it < nwi; it += NB*(NT/64)) {
+                        run_item2(d, r2);
+                        r2 += NB*(NT/64);
+                        while (r2 >= rpe) { r2 -= rpe; ++d; }
+                    }
+                } else {
+#pragma unroll 1
+                    while (true) {
+                        int it = 0;
+                        if (lane == 0) { it = (int) atomicAdd(gu_work, 1u); }
+                        it = __builtin_amdgcn_readfirstlane(it);
+                        if (it >= nwi) { break; }
+                        int d, r2;
+                        if (rpe == 192) { d = it / 192; r2 = it % 192; }
+                        else if (rpe == 128) { d = it >> 7; r2 = it & 127; }
+                        else { d = it / rpe; r2 = it % rpe; }
+                        run_item2(d, r2);
+                    }
+                }
+            } else {
+                iq_gu_4row(std::integral_constant<ggml_type, GGML_TYPE_IQ4_XS>{});
+            }
+        } else {
             const int l16 = lane % 16, ii = l16 % 8, sb0 = l16 / 8, p = ii/2, h = ii % 2;
             const int nwi = T*NU*(ffr/4);                    // wave items
             const int gw = bid*(NT/64) + wu_;
@@ -1057,10 +1610,35 @@ __global__ void hc_persist_kernel(const hc_src src_in, const float * __restrict_
         HTS(9)
         grid_sync_all();
         HTS(10)
+        if constexpr (IQ && T > 1) {
+            // all blocks exited gate/up before bar4; reset the dynamic work counter for the next call
+            if (bid == 0 && tid == 0) { atomicExch(&g_hcp_gu_work, 0u); }
+        }
         // down inputs -> q8_1 in the arena: [token*NU + slot][NBK] blocks, then the shared expert's [token][ff/32]
         // (up to QU loads per thread in flight: the L2 reads are shared by all blocks)
         q81 * dq = (q81 *) arena;
-        {
+        if constexpr (IQ) {
+            const int ffr4 = ffr/4, nm4 = T*NU*ffr4, ff4 = ffn.ff/4;
+            const float4 * const mh4 = (const float4 *) &g_hcp_mh[0][0];
+            constexpr int QU = T;               // T float4 loads/thread covers T*10*96 float4 in one pass
+#pragma unroll 1
+            for (int base = tid; base < nm4; base += QU*NT) {
+                float4 v[QU];
+#pragma unroll
+                for (int u = 0; u < QU; ++u) {
+                    v[u] = mh4[min(base + u*NT, nm4 - 1)];
+                }
+#pragma unroll
+                for (int u = 0; u < QU; ++u) {
+                    const int i4 = base + u*NT;
+                    if (i4 < nm4) { moe_quant4(v[u], dq[i4/8], i4 % 8); }
+                }
+            }
+            for (int j4 = tid; j4 < T*ff4; j4 += NT) {
+                const float4 vs = ((const float4 *) g_hcp_h[j4 / ff4])[j4 % ff4];
+                moe_quant4(vs, dq[(nm4 + j4)/8], (nm4 + j4) % 8);
+            }
+        } else {
             const int ffr4 = ffr/4, nm4 = T*NU*ffr4, ff4 = ffn.ff/4, ntot = nm4 + T*ff4;
             constexpr int QU = T < 4 ? 4 : 5;   // one round of loads up to T = 4 (4160 float4 at ffr 384)
 #pragma unroll 1
@@ -1087,7 +1665,101 @@ __global__ void hc_persist_kernel(const hc_src src_in, const float * __restrict_
         HTS(12)
         const q81 * sq = dq + T*NU*NBK;
         const int PD = ffn.ff/64;
-        {
+        if constexpr (IQ) {
+            // remap down over all 16 waves: waves 0..14 cover 3 balanced row groups x 5 expert slices (LPR=4),
+            // wave 15 computes shared-expert down in parallel; partials reuse dead xqk LDS space
+            static_assert(NT == 1024, "IQ down mapping requires 16 waves per block");
+            static_assert(sizeof(xqk) >= 6*44*T*sizeof(float), "xqk must hold down partials");
+            float * const part_lds  = (float *) xqk;
+            float * const shexp_lds = part_lds + 5*44*T;
+            const block_q8_1 * const dqb = (const block_q8_1 *) dq;
+            if (wu_ < 15) {
+                const int rg = wu_ % 3, es = wu_ / 3;
+                const int r0 = (rg*n)/3, r1 = ((rg + 1)*n)/3, rn = r1 - r0;
+                const int l4 = lane % 4, r_in_w = lane / 4;
+                const bool active = r_in_w < rn;
+                const int j = e0 + r0 + (active ? r_in_w : 0);
+                const char * const wrow = mo.w_down + (long long) j*mo.rd;
+                float acc[T];
+#pragma unroll
+                for (int t = 0; t < T; ++t) { acc[t] = 0.0f; }
+                const auto iq_down_loop = [&](auto tc) {
+                    constexpr ggml_type TY = decltype(tc)::value;
+#pragma unroll 1
+                    for (int d = es; d < ND; d += 5) {
+                        const int ex = __builtin_amdgcn_readfirstlane(d_ex[d]);
+                        const int nq = __builtin_amdgcn_readfirstlane(d_n[d]);
+                        const char * const erow = wrow + ex*mo.sd;
+                        if (NBK == 12) {
+                            const moe_iq_raw w0 = moe_iq_load<TY>(erow, l4);
+                            const moe_iq_raw w1 = moe_iq_load<TY>(erow, l4 + 4);
+                            const moe_iq_raw w2 = moe_iq_load<TY>(erow, l4 + 8);
+                            hcp_iq_down_dot<TY, T>(w0, dqb, l4,     12, NU, nq, d_ent[d], d_tok[d], sel_w, acc);
+                            hcp_iq_down_dot<TY, T>(w1, dqb, l4 + 4, 12, NU, nq, d_ent[d], d_tok[d], sel_w, acc);
+                            hcp_iq_down_dot<TY, T>(w2, dqb, l4 + 8, 12, NU, nq, d_ent[d], d_tok[d], sel_w, acc);
+                        } else if (NBK == 8) {
+                            const moe_iq_raw w0 = moe_iq_load<TY>(erow, l4);
+                            const moe_iq_raw w1 = moe_iq_load<TY>(erow, l4 + 4);
+                            hcp_iq_down_dot<TY, T>(w0, dqb, l4,     8, NU, nq, d_ent[d], d_tok[d], sel_w, acc);
+                            hcp_iq_down_dot<TY, T>(w1, dqb, l4 + 4, 8, NU, nq, d_ent[d], d_tok[d], sel_w, acc);
+                        } else {
+                            for (int kb = l4; kb < NBK; kb += 4) {
+                                const moe_iq_raw w0 = moe_iq_load<TY>(erow, kb);
+                                hcp_iq_down_dot<TY, T>(w0, dqb, kb, NBK, NU, nq, d_ent[d], d_tok[d], sel_w, acc);
+                            }
+                        }
+                    }
+                };
+                if (mo.dq8 == DQ_IQ4_NL) {
+                    iq_down_loop(std::integral_constant<ggml_type, GGML_TYPE_IQ4_NL>{});
+                } else {
+                    iq_down_loop(std::integral_constant<ggml_type, GGML_TYPE_Q2_0>{});
+                }
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const float a = row4_sum(acc[t]);
+                    if (l4 == 0 && active) { part_lds[(es*44 + (r0 + r_in_w))*T + t] = a; }
+                }
+            } else {
+                // wave 15: shared-expert down (load each Q8_0 pair once for all T tokens)
+                const int l8 = lane % 8, r_in_w = lane / 8;
+#pragma unroll 1
+                for (int r0 = 0; r0 < n; r0 += 8) {
+                    const int r = r0 + r_in_w;
+                    const bool ja = r < n;
+                    const int j = e0 + (ja ? r : 0);
+                    float ash[T];
+#pragma unroll
+                    for (int t = 0; t < T; ++t) { ash[t] = 0.0f; }
+                    for (int p = l8; p < PD; p += 8) {
+                        const int * const w = (const int *) (ffn.w_sdown + (long long) j*(ffn.ff/32*34) + p*68);
+                        int wv[17];
+#pragma unroll
+                        for (int q = 0; q < 17; ++q) { wv[q] = w[q]; }
+#pragma unroll
+                        for (int t = 0; t < T; ++t) {
+                            ash[t] += pair_dot(wv, sq[t*(ffn.ff/32) + 2*p], sq[t*(ffn.ff/32) + 2*p + 1]);
+                        }
+                    }
+#pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        const float a = row8_sum(ash[t]);
+                        if (l8 == 0 && ja) { shexp_lds[r*T + t] = a*pw[t]; }
+                    }
+                }
+            }
+            lds_sync();
+            // coalesced output write and P2P push: wave t writes contiguous rows e0..e1-1 for token t
+            if (wu_ < T && lane < n) {
+                const int t = wu_, r = lane, j = e0 + r;
+                float o = shexp_lds[r*T + t];
+#pragma unroll
+                for (int es = 0; es < 5; ++es) { o += part_lds[(es*44 + r)*T + t]; }
+                mo.out[t*E + j] = o;
+#pragma unroll
+                for (int k = 0; k < (AR4 ? ARNS : 1); ++k) { if (k < mo.push.n) { mo.push.inbox[k][pofs + t*E + j] = o; } }
+            }
+        } else {
             // a wave takes 4 output rows (16 lanes per row: lane b < NBK has K block b, or block pair b < NBK/2 for
             // q8_0) and loops over the distinct experts (wave-uniform) in batches of EB with all loads first; each loaded
             // block serves every token using that expert; the shared expert's PD block pairs of the row on lanes b < PD
@@ -1437,14 +2109,20 @@ static void hc_persist_launch_t(ggml_backend_cuda_context & ctx, const ggml_cgra
     static int ndbg = 0;
     if (dbg && ndbg < 8) { ndbg++; fprintf(stderr, "hc_persist: %s T=%d post=%d stash=%d inj=%d\n", nd[9]->name, (int) norm->src[0]->ne[2], (int) POST, (int) STASH, (int) INJ); }
     const bool ar4 = hcp_ar_group4(ctx.device);
+    bool early_q = false;
+    for (int m = 0; m < early.nq; ++m) { if ((early.rows[m] >> 24) != 0) { early_q = true; } }
+    const bool iq  = (ffn.moe.on && ffn.moe.gq5 >= GQ_IQ2_S) || early_q;
     switch (norm->src[0]->ne[2]) {
-#define HCP_K(TT) do { if (ar4) { hc_persist_kernel<TT, POST, STASH, INJ, true><<<NB, NT, 0, st>>>(src, w, wd, wu, eps, lo_scale, pre_scale, xpost, xn, mixed, ffn, early, ar, hts); } \
-                        else     { hc_persist_kernel<TT, POST, STASH, INJ, false><<<NB, NT, 0, st>>>(src, w, wd, wu, eps, lo_scale, pre_scale, xpost, xn, mixed, ffn, early, ar, hts); } } while (0)
+#define HCP_K1(TT, A4, QI) hc_persist_kernel<TT, POST, STASH, INJ, A4, QI><<<NB, NT, 0, st>>>(src, w, wd, wu, eps, lo_scale, pre_scale, xpost, xn, mixed, ffn, early, ar, hts)
+#define HCP_K(TT) do { if (iq)       { if (ar4) { HCP_K1(TT, true, true); } else { HCP_K1(TT, false, true); } } \
+                        else if (ar4) { HCP_K1(TT, true, false); } \
+                        else          { HCP_K1(TT, false, false); } } while (0)
         case 1: HCP_K(1); break;
         case 2: HCP_K(2); break;
         case 3: HCP_K(3); break;
         case 4: HCP_K(4); break;
 #undef HCP_K
+#undef HCP_K1
         default: GGML_ABORT("hc_persist: token count");
     }
     CUDA_CHECK(cudaGetLastError());
@@ -1569,15 +2247,19 @@ static bool hc_persist_moe(const ggml_cgraph * cgraph, int i, int js, int T, int
     if (glu->src[1] == gate && glu->src[0] == up) { std::swap(gate, up); }
     const ggml_tensor * wg = gate->src[0], * wu = up->src[0], * wd = down->src[0];
     static const bool q5k_on = [] { const char * v = getenv("GGML_CUDA_HCP_MOE_Q5K"); return !v || atoi(v) != 0; }();
+    static const bool iq_on  = [] { const char * v = getenv("GGML_CUDA_HCP_MOE_IQ"); return v && atoi(v) != 0; }();
+    const bool gu_iq = iq_on && NT == 1024 && (wg->type == GGML_TYPE_IQ2_S || wg->type == GGML_TYPE_IQ3_XXS ||
+                                               wg->type == GGML_TYPE_IQ3_S || wg->type == GGML_TYPE_IQ4_XS);
+    const bool dn_iq = wd->type == GGML_TYPE_IQ4_NL || wd->type == GGML_TYPE_Q2_0;
     const int64_t ffr = wg->ne[1];
     const bool ok = ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && glu->src[0] == gate && glu->src[1] == up &&
         ggml_get_op_params_i32(glu, 1) == 0 && down->src[1] == glu && mul->src[0] == down && mul->src[1] == wts &&
-        (wg->type == GGML_TYPE_Q4_K || (wg->type == GGML_TYPE_Q5_K && q5k_on) || wg->type == GGML_TYPE_Q8_0) &&
+        (wg->type == GGML_TYPE_Q4_K || (wg->type == GGML_TYPE_Q5_K && q5k_on) || wg->type == GGML_TYPE_Q8_0 || gu_iq) &&
         wu->type == wg->type && (wg->type != GGML_TYPE_Q8_0 || (((uintptr_t) wg->data) % 4 == 0 && ((uintptr_t) wu->data) % 4 == 0)) &&
         ggml_is_contiguous(wg) && ggml_is_contiguous(wu) &&
         wg->ne[0] == E && wu->ne[0] == E && wu->ne[1] == ffr && wg->ne[2] == NR && wu->ne[2] == NR &&
         ffr % 64 == 0 && ffr <= FFRMAX && ffr/32 <= 16 && ff/64 <= 16 && ((uintptr_t) wg->data) % 16 == 0 && ((uintptr_t) wu->data) % 16 == 0 &&
-        (wd->type == GGML_TYPE_Q5_1 || wd->type == GGML_TYPE_Q8_0) && ggml_is_contiguous(wd) && wd->ne[0] == ffr &&
+        (gu_iq ? dn_iq : wd->type == GGML_TYPE_Q5_1 || wd->type == GGML_TYPE_Q8_0) && ggml_is_contiguous(wd) && wd->ne[0] == ffr &&
         wd->ne[1] == E && wd->ne[2] == NR && ((uintptr_t) wd->data) % 4 == 0 &&
         gate->src[1]->ne[0] == E && ggml_nelements(gate->src[1]) == (int64_t) E*T &&
         // the FFN output: moe_out (the last expert ADD) + the gated shared expert
@@ -1605,7 +2287,8 @@ static bool hc_persist_moe(const ggml_cgraph * cgraph, int i, int js, int T, int
             return false;
         }
     }
-    mo->gq5 = wg->type == GGML_TYPE_Q5_K ? 1 : wg->type == GGML_TYPE_Q8_0 ? 2 : 0;
+    mo->gq5 = wg->type == GGML_TYPE_Q5_K ? 1 : wg->type == GGML_TYPE_Q8_0 ? 2 : wg->type == GGML_TYPE_IQ2_S ? GQ_IQ2_S :
+              wg->type == GGML_TYPE_IQ3_XXS ? GQ_IQ3_XXS : wg->type == GGML_TYPE_IQ3_S ? GQ_IQ3_S : wg->type == GGML_TYPE_IQ4_XS ? GQ_IQ4_XS : 0;
     mo->w_gate = (const char *) wg->data;
     mo->w_up   = (const char *) wu->data;
     mo->w_down = (const char *) wd->data;
@@ -1614,7 +2297,7 @@ static bool hc_persist_moe(const ggml_cgraph * cgraph, int i, int js, int T, int
     mo->sd = (long long) wd->nb[2];
     mo->rd = (long long) wd->nb[1];
     mo->ffr = (int) ffr;
-    mo->dq8 = wd->type == GGML_TYPE_Q8_0;
+    mo->dq8 = wd->type == GGML_TYPE_Q8_0 ? 1 : wd->type == GGML_TYPE_IQ4_NL ? DQ_IQ4_NL : wd->type == GGML_TYPE_Q2_0 ? DQ_Q2_0 : 0;
     mo->nused = nused;
     mo->clamp = ggml_get_op_params_f32(cl, 0);
     mo->out = (float *) nd[js + 7]->data;
@@ -1705,13 +2388,28 @@ static void hc_persist_early(ggml_backend_cuda_context & ctx, const ggml_cgraph 
         }
         const ggml_tensor * t = nd[j];
         int len = 0;
+        int ety = HCP_ETY_Q8_0;
         std::vector<const ggml_tensor *> produced;
-        if (t->op == GGML_OP_MUL_MAT && t->src[1] == mixed && t->src[0]->type == GGML_TYPE_Q8_0 && e->nq < HCP_EARLY_Q8) {
+        static const bool early_q_on = [] { const char * v = getenv("GGML_CUDA_HCP_EARLY_Q"); return v && atoi(v) != 0; }();
+        auto match_early_type = [&](ggml_type wt, size_t & align) -> int {
+            if (wt == GGML_TYPE_Q8_0) { align = 4; return HCP_ETY_Q8_0; }
+            if (!early_q_on || NT != 1024) { return -1; }
+            switch (wt) {
+                case GGML_TYPE_Q4_K:   align = 16; return HCP_ETY_Q4_K;
+                case GGML_TYPE_Q5_K:   align = 16; return HCP_ETY_Q5_K;
+                case GGML_TYPE_Q6_K:   align = 2;  return HCP_ETY_Q6_K;
+                case GGML_TYPE_IQ4_XS: align = 8;  return HCP_ETY_IQ4_XS;
+                case GGML_TYPE_BF16:   align = 16; return HCP_ETY_BF16;
+                default: return -1;
+            }
+        };
+        size_t walign = 4;
+        if (t->op == GGML_OP_MUL_MAT && t->src[1] == mixed && e->nq < HCP_EARLY_Q8 && (ety = match_early_type(t->src[0]->type, walign)) >= 0) {
             const ggml_tensor * w = t->src[0];
             // big matrices stay with MMVQ (tuned for GCN, faster than this 8-lane path); small ones save a launch
             static const int max_rows = [] { const char * v = getenv("GGML_CUDA_HC_PERSIST_EARLY_MAXROWS"); return v ? atoi(v) : 1 << 30; }();
-            if (w->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(w) && w->ne[0] == E && w->ne[2] == 1 && ((uintptr_t) w->data) % 4 == 0 &&
-                    w->ne[1] <= max_rows &&
+            if (ggml_is_contiguous(w) && w->ne[0] == E && w->ne[2] == 1 && w->ne[3] == 1 && ((uintptr_t) w->data) % walign == 0 &&
+                    w->ne[1] <= max_rows && w->ne[1] < (1 << 24) &&
                     t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == w->ne[1] && t->ne[1] == T) {
                 len = 1;
                 produced = { t };
@@ -1743,8 +2441,8 @@ static void hc_persist_early(ggml_backend_cuda_context & ctx, const ggml_cgraph 
                 if (len == 1) {
                     e->w[e->nq] = (const char *) t->src[0]->data;
                     e->out[e->nq] = (float *) t->data;
-                    e->rows[e->nq] = (int) t->src[0]->ne[1];
-                    e->rows_total += e->rows[e->nq];
+                    e->rows[e->nq] = (int) t->src[0]->ne[1] | (ety << 24);
+                    e->rows_total += (int) t->src[0]->ne[1];
                     e->nq++;
                 } else {
                     const ggml_tensor * mul = nd[j + 4], * sp = mul->src[0]->op == GGML_OP_UNARY ? mul->src[0] : mul->src[1];

@@ -456,6 +456,8 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         res->t_layer_inp[il] = res_hc;
 
         if (hparams.is_ple(il)) {
+            // finish the previous layer's FFN before PLE conv state expansion interleaves nodes into it
+            ggml_build_forward_expand(gf, res_hc);
             res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
         }
 
