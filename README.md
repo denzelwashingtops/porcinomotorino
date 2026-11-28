@@ -220,4 +220,4 @@ Micro Devices, Inc.
   Qwen3.8 Flash-Next `IQ3_S` GSQ, MTP `Q8_0`, and `mmproj` GGUFs.
 - [danielhanchen](https://github.com/ggml-org/llama.cpp/pull/28243) for Qwen3.8 Flash-Next
   MTP draft head support, and all upstream contributors credited in Castagna Veloce.
-- [the gfx906 discord](https://discord.gg/ukcgqjQXsP) for the inspiring environment.
+- [The gfx906 discord](https://discord.gg/ukcgqjQXsP) for the inspiring environment.
