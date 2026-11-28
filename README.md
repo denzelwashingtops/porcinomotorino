@@ -1,232 +1,125 @@
-# Castagna Veloce: the AMD Instinct MI50 inference engine
+# Porcino Motorino: Qwen3.8 Flash-Next IQ3_S on AMD Instinct MI50
 
 <p align="center">
-  <img src="assets/castagna-veloce.jpg" alt="Castagna Veloce logo: a cartoon chestnut running fast" width="520">
+  <img src="assets/PorcinoMotorino.png" alt="Porcino Motorino logo" width="520">
 </p>
 
-Castagna Veloce is an inference engine built and tuned for a single GPU: the AMD Instinct MI50
-(Vega 20, `gfx906`), with 32 GB of HBM2 per card. It runs current large models across 2 to
-8 cards: the DeepSeek V4 Flash, GLM-5.3-Flash and Qwen3.8 Flash-Next mixtures of experts and
-the dense Qwen3.8 27B. The cards are joined by tensor parallelism over plain PCIe, and
-speculative decoding (MTP, DSpark) makes single-user generation fast.
+Porcino Motorino is a fork of [Castagna Veloce](https://github.com/benpeterson40/castagna-veloce)
+(itself a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp)) built for running
+**Qwen3.8 Flash-Next at 3 bits (`IQ3_S`, ~78 GiB)** with **256K context, MTP speculative
+decoding, and vision** on **4x AMD Instinct MI50 (`gfx906`, 32 GB)** over plain PCIe,
+including bifurcated PCIe Gen3 x4 risers.
 
-It is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp). It uses the same GGUF
-weights and the same `llama-server` with its OpenAI-compatible API and Web UI. On top of that
-it adds gfx906 kernels, fused operations for MoE-era architectures, and multi-GPU plumbing
-designed for cards without matrix cores or fast interconnects.
+Upstream Castagna Veloce tuned Qwen3.8 Flash-Next's persistent kernels for 4-bit K-quant
+weights (`UD-Q4_K_XL`, 111 GiB, 32K context). Dropping to an `IQ3_S` i-quant frees ~33 GiB
+of HBM2 for a full 256K context window on 4 cards, but fell off the persistent decode and
+grouped prefill fast paths (~42 tok/s AR decode, ~1,257 tok/s pp2048). Porcino Motorino
+adds native `gfx906` i-quant MoE kernels, persistent megakernel extensions, prefill graph
+fusions, and compressed PCIe P2P all-reduces to bring `IQ3_S` to **91 tok/s AR**,
+**140 tok/s with MTP**, and **1,571-1,656 tok/s prompt processing**.
 
-**Issues and contributions are welcome,** especially from other MI50 and MI60 owners.
+Every new optimization is opt-in via environment variables (off by default), so all existing
+[Castagna Veloce models and guides](docs/models/README.md) continue to work unchanged.
 
-## Models and benchmarks
+**Quant compatibility:** Porcino Motorino was built and tested specifically around
+[SC117's Qwen3.8 Flash-Next `IQ3_S` GSQ](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF)
+quant. Other Qwen3.8 Flash-Next GGUFs run safely too (every kernel falls back cleanly when a
+tensor type does not match) and still benefit from the prefill graph fusions, INT8/BF16 P2P
+all-reduces, GDN/sampler optimizations, and grouped prefill MoE tiles (`IQ2_XS`, `IQ2_XXS`,
+`IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `Q2_0`, `Q2_K`, `Q4_K`, `Q5_K`). To hit the
+full persistent decode fast path (`GGML_CUDA_HCP_MOE_IQ=1`, `GGML_CUDA_HCP_EARLY_Q=1`,
+`GGML_CUDA_HCP_OUT_FUSE=1`), a quant needs `IQ2_S`/`IQ3_XXS`/`IQ3_S`/`IQ4_XS` routed gate/up
+experts paired with `IQ4_NL`/`Q2_0` down experts (or upstream `Q4_K`/`Q5_K`/`Q8_0` gate/up
+with `Q5_1`/`Q8_0` down), `Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`BF16` early projections, and
+`Q8_0` output projections.
 
-| Model | Cards | Inference modes | Hugging Face weights | Single-user speed |
-| --- | --- | --- | --- | --- |
-| [DeepSeek V4 Flash](docs/models/deepseek-v4-flash.md) | 4 (TP4) | AR, DSpark | antirez [IQ2XXS 0731](https://huggingface.co/antirez/deepseek-v4-gguf/blob/e7f04037032990db0346398d249baf9fb9df1ccc/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf) · [DSpark 0731](https://huggingface.co/antirez/deepseek-v4-gguf/blob/e7f04037032990db0346398d249baf9fb9df1ccc/DeepSeek-V4-Flash-DSpark-support-0731.gguf) | **1,161 tok/s pp**; **81.3 tok/s tg** with DSpark (63.5 AR) |
-| [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 4 (TP4) | AR, MTP, images | Unsloth [UD-Q2_K_XL](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF/tree/621d456e93e926e4b52f85cff5f634358c1828f9/UD-Q2_K_XL) · [mmproj F16](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF/blob/621d456e93e926e4b52f85cff5f634358c1828f9/mmproj-F16.gguf) | **978 tok/s pp**; **79.5 tok/s tg** with MTP (70.2 AR) |
-| [Qwen3.8 27B](docs/models/qwen3.8-27b.md) | 2 (TP2) | AR, MTP, images | Unsloth [UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/blob/4ca720788d1e01f1bff70c033e0d0028fd02e502/Qwen3.8-27B-UD-Q4_K_XL.gguf) · [MTP Q4_0](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/blob/4ca720788d1e01f1bff70c033e0d0028fd02e502/MTP/mtp-Qwen3.8-27B-Q4_0.gguf) · [mmproj F16](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/blob/4ca720788d1e01f1bff70c033e0d0028fd02e502/mmproj-F16.gguf) | **702 tok/s pp**; **69.5 tok/s tg** with MTP (43.9 AR) |
-| [Qwen3.8 Flash-Next, decode profile](docs/models/qwen3.8-flash-next.md#decode-profile-chat-agents) | 4 (two TP2 pairs) | AR, MTP, images | Unsloth [UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/38bb39ee97821de2c9009abb7e93950eec396e66/UD-Q4_K_XL) · [MTP Q8_0](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/38bb39ee97821de2c9009abb7e93950eec396e66/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf) · [mmproj F16](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/38bb39ee97821de2c9009abb7e93950eec396e66/mmproj-F16.gguf) | **1,939 tok/s pp**; **119.0 tok/s tg** with MTP (79.5 AR) |
-| [Qwen3.8 Flash-Next, prefill profile](docs/models/qwen3.8-flash-next.md#prefill-profile-long-prompts-documents) | 4 (layer split) | AR, MTP, images | Unsloth [UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/38bb39ee97821de2c9009abb7e93950eec396e66/UD-Q4_K_XL) · [MTP Q8_0](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/38bb39ee97821de2c9009abb7e93950eec396e66/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf) · [mmproj F16](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/38bb39ee97821de2c9009abb7e93950eec396e66/mmproj-F16.gguf) | **2,615 tok/s pp**; **79.1 tok/s tg** with MTP (52.3 AR) |
-| [GLM-5.3-Flash Q4](docs/models/glm-5.3-flash.md#q4-on-8-cards) | 8 (TP4×2) | AR, MTP, images | Unsloth [UD-Q4_K_XL](https://huggingface.co/unsloth/GLM-5.3-Flash-GGUF/tree/621d456e93e926e4b52f85cff5f634358c1828f9/UD-Q4_K_XL) | **1,299 tok/s pp**; **78.9 tok/s tg** with MTP (63.7 AR) |
-| [DeepSeek V4.1 Flash](docs/models/deepseek-v4.1-flash.md) | 8 (TP4×2) | AR, images | vcruz305 [Q2_K](https://huggingface.co/vcruz305/DeepSeek-V4.1-Flash-GGUF/tree/c4a085541cb53f67ee5e57b63d255e80cef286e7) · smalinin [mmproj BF16](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF/blob/fb2ce0313f74a0e1c3950cdf3e051c124dd0b39e/mmproj-DeepSeek-V4.1-Flash-BF16.gguf) | **1,316 tok/s pp**; **85.7 tok/s tg** plain (86.4 AR) |
+## Headline results (4x MI50, Qwen3.8 Flash-Next IQ3_S)
 
-**pp** is llama-bench prompt processing of a 2,048-token prompt. **AR** is plain autoregressive
-decoding (llama-bench, 128 tokens). The bold **tg** numbers are the `llama-server` decode
-rate over [20 varied prompts](docs/BENCHMARKS.md#speculative-decoding-serving) of 200
-greedy tokens each, with the model's drafter where it helps. Speculative speed depends on the
-text: code, lists and translations draft far better than stories. All numbers are for a
-single user, measured 2026-10-05/06 on the current code. Each model guide lists the exact
-command and settings, and [BENCHMARKS.md](docs/BENCHMARKS.md) has the full method.
+Measured on 4x AMD Instinct MI50 32 GB (`gfx906`), `LLAMA_TP_GROUP=2` (two TP2 pairs), on a
+PCIe Gen4 slot bifurcated through a **PCIe Gen3 x4 riser** (~8.9 GB/s aggregate two-pair P2P),
+with `Qwen3.8-Flash-Next` `IQ3_S` (78.09 GiB, 512 experts, top-10) + `MTP Q8_0` + `mmproj BF16`:
 
-**Against stock llama.cpp:** on Qwen3.8 27B, with the same model on the same kind of cards,
-Castagna Veloce decodes 23% faster and processes prompts 70–75% faster, as measured with
-BetterBench ([Qwen3.8 27B benchmarks](docs/models/qwen3.8-27b-benchmarks.md)).
+| Benchmark | Stock Castagna Veloce (`main`, switches off) | Porcino Motorino (`serve-qfn.sh` switches) | Gain |
+| --- | ---: | ---: | ---: |
+| `llama-bench` plain decode (`tg128`, `-ub 320`) | 42.5 tok/s | **91.0 tok/s** | **2.14x (+114%)** |
+| `llama-bench` prefill (`pp2048`, `-ub 320`, default split) | 1,256.6 tok/s | **1,571.3 tok/s** | **+25.0%** |
+| `llama-bench` prefill (`pp2048`, `-ub 320`, `split 21,27`) | 1,256.6 tok/s | **1,601.3 tok/s** | **+27.4%** |
+| `llama-bench` prefill (`pp2048`, `-ub 512`, `split 21,27`, `INT8=1`, `Q8_V4=2`) | - | **1,655.8 tok/s** | **+31.8%** |
+| `llama-server` MTP decode (8 prompts, `-c 262144` + vision) | ~95.0 tok/s* (`31.6 ms/step`) | **138.6-140.3 tok/s** (`22.4 ms/step`) | **+47.7% (-29% step)** |
+| `llama-server` MTP prompt (8 prompts, `-c 262144` + vision) | 912 tok/s** | **1,001 tok/s** (`989 tok/s` on 2,930-tok prompt) | **+9.8%** |
 
-## New features
+\* Baseline MTP server rate after initial i-quant decode/load switches (`0398ae176`); stock `main` without them runs plain decode at 42.5 tok/s.
+\*\* Server prompt rate before the prefill optimization passes (`236266145`).
 
-Everything below was written for Castagna Veloce, and none of it is in upstream llama.cpp
-(checked against v0.6.0). Most of it can be switched off with an environment variable for
-A/B tests. The speed figures were measured on 4 cards (Qwen3.8 27B on 2) when each feature
-landed.
-
-### Kernels for the MI50
-
-- **i-quant MoE decode kernels** for the IQ2_XXS, IQ2_XS, IQ3_XXS and IQ4_XS experts of the
-  2-bit models, for batches of up to 64 tokens: GLM-5.3 decoding went from 41 to 62 tok/s.
-- **Expert-grouped quantized MoE GEMM for prefill**, i-quants included: GLM-5.3 prompt
-  processing 682 → 960 tok/s.
-- **Small-batch matvecs** for K-quants (q4_K, q5_K, q6_K, iq4_xs), Q8_0 (with a split-K
-  variant), F16 and F32, for 1 to 16 tokens. They are sized for speculative-decoding verify
-  batches.
-- **q2_K MoE kernel with aligned 16-byte loads** for DeepSeek V4's expert down projection:
-  101 → 71 µs at 6 tokens.
-- **64-head lightning indexer** for DeepSeek V4's verify and prefill batches: a verify call
-  went from 118 to 15 µs, and prefill rose 6%.
-- **Sparse attention for DeepSeek V4's compressed layers** in decode and prefill: prefill
-  +16%. At contexts up to about 2K tokens the indexer is skipped (decode 53 → 58 tok/s).
-- **`DSV4_COMP_POOL`**, a new op that runs DeepSeek V4's compressor gather, pooling and
-  norm as one kernel: decode +8%. Skipping its padding blocks gave another +7%.
-- **Prefill GEMM fixes:** split-K F16/F32 GEMMs for few-row, long-K shapes, and grids
-  reordered for memory channels in MoE reduction and HC mixing: DeepSeek V4 prefill
-  1,050 → 1,143 tok/s.
-
-### Fused operations
-
-- **Hyper-connection step** in one kernel (HC post, mix, pre, RMS norm and scale), with F16
-  or quantized weights at 1–6 tokens: DeepSeek V4 decoding +11%, and DSpark serving
-  75 → 80 tok/s.
-- **DeepSeek V4 state-row, position-embedding and multi-matrix fusions:** kernel launches
-  per token went from 4,400 to 1,200, and decoding from 37 to 44 tok/s.
-- **Router and top-k in one kernel:** matvec, gating, top-k and weight normalization, for
-  DeepSeek V4.1 at one token and GLM-5.3 at 1–4 tokens.
-- **Gate/up + SwiGLU, matvec + residual add, broadcast gate and small-concat kernels** for
-  the verify batches. Together with the small-batch matvecs they took Qwen3.8 27B MTP from
-  65.6 to 69.4 tok/s.
-- **KDA gated-norm fusion, Q8 activations reused across weight types, and batched sibling
-  matvecs:** GLM-5.3 about +4%.
-
-### Multiple cards
-
-- **Tensor-parallel pairs:** tensor parallelism inside pairs of cards, with the layers
-  pipelined across the pairs. Qwen3.8 Flash-Next's decode profile runs this way
-  ([how it works](#tensor-parallel-pairs)).
-- **PCIe all-reduce for both layouts:** pairs write straight into the peer card's memory;
-  groups of four use kernel peer writes for decode-sized tensors and copy-engine DMA for
-  prefill-sized ones (DMA: +2% prefill).
-- **Persistent hyper-connection and MoE kernels** with each pair's all-reduce fused in, for
-  the Qwen3.8 Flash-Next decode profile.
-- **Split output head** for DeepSeek V4, with a mirrored copy for the DSpark drafter: plain
-  decoding +3%.
-- **Several virtual devices per card** for pipelined layer-split prefill.
-
-### Speculative decoding and serving
-
-- **DSpark for DeepSeek V4 Flash:** a converter from antirez's DSpark GGUF to llama.cpp's
-  DFlash draft format, plus the KV-cache and crash fixes that made it run. It reaches
-  81 tok/s, against 64 for plain decoding.
-- **MTP drafter graph reuse** and **catch-up merged into the draft step:** GLM-5.3
-  +4–8% and +5–9%.
-- **Verify-shaped last prompt chunk** (`LLAMA_CKPT_LAST_VERIFY`): one graph rebuild fewer per
-  request, +1–2% throughput and a faster first token.
-- **Draft vocabulary prefix** (`LLAMA_MTP_DRAFT_VOCAB`): the drafter scores only the first
-  96K token ids, split across the cards, while the target still checks every draft against
-  the full vocabulary. This is the idea of
-  [FR-Spec](https://arxiv.org/abs/2502.14856) applied to an MTP head.
-
-### Accuracy
-
-- **F32-accumulating vision encoders** for GLM-5.3, Qwen3.8 and DeepSeek V4.1: 0.13–1.7% off a
-  full-precision reference, against 4.7–23% before. This costs some encode time, not speed
-  elsewhere.
-
-## Tensor-parallel pairs
-
-Castagna Veloce can run tensor parallelism in **pairs** of cards. Each pair splits every
-matrix of its layers across its two cards, the layers are divided between the pairs, and the
-pairs run as a pipeline. Qwen3.8 Flash-Next's decode profile uses this layout on 4 cards,
-while DeepSeek V4, GLM-5.3 and DeepSeek V4.1 run as groups of four. Upstream llama.cpp's
-`-sm tensor` always puts all cards into one group.
-
-```mermaid
-flowchart LR
-  subgraph P1["Pair 1: first half of the layers"]
-    G0["GPU 0"] <-->|all-reduce| G1["GPU 1"]
-  end
-  subgraph P2["Pair 2: second half of the layers"]
-    G2["GPU 2"] <-->|all-reduce| G3["GPU 3"]
-  end
-  P1 -->|activations| P2
-```
-
-Why pairs suit the MI50:
-
-- **Point-to-point exchanges.** These cards have no fast links between them, so every
-  tensor-parallel all-reduce crosses PCIe. Inside a pair, each card exchanges with one peer
-  only. A group of four needs an all-to-all exchange in which every card sends to three others
-  over shared PCIe lanes.
-- **Direct writes into the peer's memory.** The MI50 exposes all of its VRAM over PCIe (a
-  32 GB BAR). Each card pushes its partial result into an inbox on the other card and raises a
-  flag there, then waits on its own local memory. That is one PCIe crossing per value instead
-  of a round trip through host memory. Cards without peer access fall back to staging through
-  host memory automatically.
-- **The pairs overlap.** Reductions are queued deep on the GPUs, so the host can submit a whole
-  step ahead and both pairs work at the same time instead of taking turns.
-- **Fused into the layer.** In Qwen3.8 Flash-Next's decode profile, each pair's all-reduce runs
-  inside persistent kernels that also do the model's hyper-connection and MoE steps. Both cards
-  add the partial results in the same order, so their copies stay bit-identical.
-
-Choosing the layout:
-
-| `LLAMA_TP_GROUP` | Layout | Used by |
-| --- | --- | --- |
-| `2` | pairs: 2 + 2 on 4 cards, 2 + 2 + 2 + 2 on 8 | Qwen3.8 Flash-Next, decode profile |
-| `4` | groups of four: one group on 4 cards, two on 8 | DeepSeek V4, GLM-5.3, DeepSeek V4.1 |
-| `0` | one group over all cards, as in upstream llama.cpp | |
-
-Left unset with `-sm tensor` on 4 or more cards, it also gives pairs, so the model guides
-always set it. `LLAMA_TP_LAYER_SPLIT=a,b,...` sets the share of layers each group gets; by
-default it follows each group's free memory.
-
-## Philosophy
-
-- One target: AMD Instinct MI50/MI60 (`gfx906`). Every kernel choice is measured on these
-  cards. Other GPUs still build, but they are untested.
-- 4 cards per model as the main target, the sweet spot for 32 GB cards and today's large
-  MoE models at 2–4 bits; 8 cards as two 4-card groups.
-- Single-user latency first: speculative decoding is the default wherever a model has a
-  drafter.
-- Preserve quality. Every new kernel or fusion has a `test-backend-ops` case checked
-  against the CPU backend, and every model's perplexity is re-checked after each change.
-  Changes meant to be exact are verified bit-identical. Changes that alter rounding say so
-  and are judged over many prompts, not one.
-- Nearly every optimization has a runtime switch, usually a `GGML_CUDA_*` environment
-  variable, to turn it off for A/B tests and bug reports.
-- Stay close to llama.cpp: GGUF, `llama-server`, the usual tools and flags.
+Quality (`llama-perplexity` KLD vs `236266145` baseline, 12 chunks `-b 512`):
+- Prefill with block-16 `INT8` P2P (`GGML_CUDA_AR_P2P_INT8=2`, default in `serve-qfn.sh`):
+  `PPL(Q)/PPL(base) = 1.00130 +- 0.00622`, `Same top-1 = 92.48%` (vs `1.00250` on BF16 wire).
+- Decode/verify (`-b 4`, 4 chunks): `Mean KLD = 0.000000`, `Same top-1 = 100.000%` for the
+  prefill additions; overall decode switches verified at `PPL ratio = 1.00053 +- 0.00728`.
 
 ## Quickstart
 
 ### 1. Build
 
-Supported setup: Ubuntu 26.04 LTS with its own ROCm 7.1 packages, which still ship `gfx906`
-code. Kernel 7.0, HIP 7.1, LLVM/Clang 21.
+Supported setup: Ubuntu 26.04 LTS with ROCm 7.1 (`gfx906`), HIP 7.1, LLVM/Clang 21.
 
 ```sh
 sudo apt install build-essential cmake git hipcc libamdhip64-dev libhipblas-dev librocblas-dev \
   rocm-device-libs-21 rocminfo rocm-smi
-git clone https://github.com/benpeterson40/castagna-veloce
-cd castagna-veloce
+git clone https://github.com/denzelwashingtops/porcinomotorino
+cd porcinomotorino
 cmake -S . -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 -DGPU_TARGETS=gfx906 \
   -DCMAKE_BUILD_TYPE=Release -DGGML_HIP_NO_VMM=ON -DGGML_HIP_GRAPHS=ON -DGGML_CUDA_FA=ON \
   -DGGML_SCHED_MAX_COPIES=8 -DLLAMA_CURL=OFF
 cmake --build build -j --target llama-server llama-cli llama-bench llama-perplexity
-rocminfo | grep -c gfx906   # one line per card
+rocminfo | grep -c gfx906   # should print 4
 ```
 
-Your user needs access to `/dev/kfd` and `/dev/dri/renderD*`, usually through the `render`
-and `video` groups. Log out and back in after changing membership. If CMake picks the wrong
-compiler, pass `-DCMAKE_HIP_COMPILER=/usr/lib/llvm-21/bin/clang++`.
+Your user needs access to `/dev/kfd` and `/dev/dri/renderD*` (`render` and `video` groups).
+If CMake picks the wrong compiler, pass `-DCMAKE_HIP_COMPILER=/usr/lib/llvm-21/bin/clang++`.
 
-### 2. Download a model
+### 2. Download weights
 
-For example GLM-5.3-Flash at 2 bits (about 109 GB, 4 cards):
+Download the `IQ3_S` GGUF, MTP `Q8_0` drafter, and vision `mmproj` from
+[SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF):
 
 ```sh
 pip install -U huggingface_hub   # provides the hf command
-hf download unsloth/GLM-5.3-Flash-GGUF --revision 621d456e93e926e4b52f85cff5f634358c1828f9 \
-  --include "UD-Q2_K_XL/*" --local-dir models/GLM-5.3-Flash-GGUF
+hf download SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF \
+  --include "IQ3_S/*" "mtp-Qwen3.8-Flash-Next-Q8_0.gguf" "mmproj-Qwen3.8-Flash-Next-BF16.gguf" \
+  --local-dir models/QFNAb
+```
+
+[`serve-qfn.sh`](serve-qfn.sh) auto-detects both this flat download layout and
+`MTP/` / `VISION/` subfolders under `models/QFNAb/`:
+
+```text
+models/QFNAb/
+  IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf (+ part 2)
+  mtp-Qwen3.8-Flash-Next-Q8_0.gguf      (or MTP/mtp-*.gguf)
+  mmproj-Qwen3.8-Flash-Next-BF16.gguf   (or VISION/mmproj-*.gguf)
 ```
 
 ### 3. Serve
 
+Run [`serve-qfn.sh`](serve-qfn.sh) from the repository root:
+
 ```sh
-HIP_VISIBLE_DEVICES=0,1,2,3 LLAMA_TP_GROUP=4 LLAMA_CKPT_LAST_VERIFY=1 \
-./build/bin/llama-server \
-  -m models/GLM-5.3-Flash-GGUF/UD-Q2_K_XL/GLM-5.3-Flash-UD-Q2_K_XL-00001-of-00004.gguf \
-  -ngl 999 -sm tensor -fa on -c 65536 -b 4096 -ub 1024 --jinja -np 1 \
-  --spec-type draft-mtp --spec-draft-n-max 1 \
-  --host 0.0.0.0 --port 8080
+./serve-qfn.sh
 ```
 
-Then, from another terminal, ask it something through the OpenAI-compatible API:
+Useful overrides:
+
+```sh
+CTX=65536 PORT=8081 ./serve-qfn.sh          # smaller context / different port
+MODEL_DIR=/mnt/models/QFNAb ./serve-qfn.sh  # custom model directory
+DRAFT=none ./serve-qfn.sh                   # disable MTP speculative decoding (auto-switches split to 21,27)
+MMPROJ=none ./serve-qfn.sh                  # disable vision projector
+AR_INT8=0 ./serve-qfn.sh                    # use BF16 prefill P2P wire instead of block-16 INT8
+DRY_RUN=1 ./serve-qfn.sh                    # inspect the resolved env + command without launching
+```
+
+Test via the OpenAI-compatible API (Web UI is at `http://localhost:8080`):
 
 ```sh
 curl http://localhost:8080/v1/chat/completions \
@@ -234,70 +127,97 @@ curl http://localhost:8080/v1/chat/completions \
   -d '{"messages": [{"role": "user", "content": "Say something"}]}'
 ```
 
-`LLAMA_TP_GROUP=4` makes the 4 cards one tensor-parallel group, and `--spec-type draft-mtp`
-turns on the model's own MTP drafter. The [GLM-5.3-Flash guide](docs/models/glm-5.3-flash.md)
-explains every setting.
+## What's new in Porcino Motorino
 
-The Web UI is at `http://localhost:8080`. For Open WebUI, the OpenAI SDK and similar
-clients, set the base URL to `http://localhost:8080/v1`. Each [model guide](docs/models)
-has the download and serve commands for that model.
+All changes live in 18 commits on top of Castagna Veloce (`3483d4627`). See the
+[Qwen3.8 Flash-Next guide](docs/models/qwen3.8-flash-next.md) for the full environment-variable
+reference (including which switches are exact vs slightly lossy).
 
-## Usage notes
+### 1. Native `gfx906` i-quant MoE kernels (`IQ3_S`, `IQ2_S`, `IQ4_NL`, `Q2_0`)
+- **Grouped prefill GEMM tiles** (`gcn-q8-gemm.cu`): added `IQ3_S`, `IQ2_S`, `IQ4_NL`, and
+  `Q2_0` to `gcn_kq4_gemm`, plus an opt-in `BN=16` tile for `IQ2_S` (`GGML_CUDA_GCN_KQ_MOE_IQ2S_BN16=1`,
+  fitting 4 blocks/CU instead of 3) and F16 in-place MoE down output directly into
+  `moe_weighted_reduction_f16in<10>` (`GGML_CUDA_GCN_MOE_OUT16=1`).
+- **Coalesced decode kernels** (`moe-vec.cu`, `moe-iq.cuh`): added `IQ3_S`, `IQ2_S`, `IQ4_NL`,
+  and `Q2_0` to `moe_coal_iq`, and routed 1-2 token `IQ3_S`/`IQ2_S` decode off the flat grid.
 
-- **GLM-5.3-Flash always reasons:** its template opens `<think>` and has no
-  `enable_thinking` switch. Set the depth per request with
-  `"chat_template_kwargs": {"reasoning_effort": "low"}` (or `"high"`; the default is
-  `"max"`), or turn reasoning off with `--reasoning-budget 0`.
-- **Images:** add `--mmproj` with the model's projector file (see its guide). The encoder
-  runs on the first card, and a very large photo can need over a gigabyte there, so cap
-  images with `--image-max-tokens 2048`.
-- **DeepSeek V4.1 Flash Q2_K** can fall into endless reasoning loops with thinking on. Use
-  `"chat_template_kwargs": {"enable_thinking": false}`, especially for images.
-- **One user per server** (`-np 1`) is the tuned configuration. The kernels for 1–6-token
-  batches are what make speculative decoding fast.
+### 2. Persistent decode megakernel extensions (`hc-persist.cu`, `moe-iq.cuh`)
+- **48/48 layers on the persistent path** (`qwen4exp.cpp`, `llama-model-loader.cpp`): fixed
+  Layer 0's `res_hc` expansion ordering so Layer 1 PLE conv nodes do not break Layer 0 MoE
+  fusion, and added load-time conversions (`LLAMA_HC_Q8=1`, `LLAMA_BF16_F32=1`,
+  `LLAMA_SHEXP_Q8=1`, `LLAMA_HC_HEAD_Q8=2`) so hyper-connections, shared experts, and output
+  heads stay on the persistent path.
+- **Persistent i-quant MoE & native early projections**: `GGML_CUDA_HCP_MOE_IQ=1` runs routed
+  i-quant experts inside `hc-persist` via a dedicated zero-spill compile-time kernel
+  (`hc_persist_moe_iq_kernel`, 0 spills across `T=1..4`). `GGML_CUDA_HCP_EARLY_Q=1` adds
+  native `Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`BF16` early projections in a split zero-spill kernel
+  (`hc_persist_early_iq_kernel`).
+- **Fused output & head stages**: `GGML_CUDA_HCP_OUT_FUSE=1` fuses GDN gated norm / Attn gate
+  + `Q8_0` output GEMV + `float4` P2P AllReduce push; `LLAMA_QWEN4_HEAD_FUSE=1` fuses
+  `model.hc_head`, `nextn.hc_head`, and MTP `blk.48` into `hc-persist`.
 
-## Hardware notes
+### 3. Decode, verify & sampler micro-kernels
+- **Specialized decode matvecs**: coalesced `Q6_K` large-M matvec (`GGML_CUDA_GCN_Q6K_MV=1`,
+  0 spills, for the LM head) and LDS-staged coalesced `BF16` matvec (`GGML_CUDA_GCN_BF16_MV=1`,
+  for `blk.1` PLE projections).
+- **Gated DeltaNet fast paths**: `GGML_GDN_CONV_FAST=1` removes false-positive `state` overlap
+  barriers when `conv_state_rows` is deferred and adds coalesced LDS staging (exact, 100%
+  identical outputs); `GGML_GDN_DEC_NT=1` uses compact LDS + non-temporal rollback-state stores
+  for `T=2..4` verify steps (exact, `0.000000` KLD).
+- **CPU verify sampling**: removed an unused ~3 MB `common_sampler_clone` per verify step in
+  `server-context.cpp` and added `LLAMA_FAST_SAMPLE=1` (chunked argmax / min-heap top-k,
+  bit-identical outputs), cutting verify sampling CPU time in half.
 
-- **Cards:** tested on MI50 32 GB (VBIOS 113-D1631700-111). The MI60 is the same `gfx906`
-  chip and should work, but it is untested. The 16 GB MI50 needs more cards for the same
-  models.
-- **Peer access:** the fastest pair all-reduce writes directly into the other card's VRAM,
-  which needs the full 32 GB BAR. Our cards have it; on cards without peer access the engine
-  stages the exchange through host memory instead.
-- **PCIe slots matter for prefill.** The tensor-parallel all-reduce moves several MB per
-  layer during prefill. On our board only 3 of 8 slots are x16; a 2-card model on two x16
-  cards prefills about 4% faster than on an x16 + x8 pair. Decode is barely affected.
-- **Clocks:** fixing the cards at the high performance level
-  (`echo high | sudo tee /sys/class/drm/card*/device/power_dpm_force_performance_level`)
-  avoids clock ramps between drafting and verifying. With speculative decoding we measured
-  +0.4% on GLM-5.3 and about +5% on Flash-Next (the latter on an earlier build). The
-  published numbers use the default `auto` on all cards but the first.
-- **Cooling:** the MI50 is passively cooled and needs real front-to-back airflow.
+### 4. Prefill graph fusions & PCIe Gen3 x4 P2P AllReduce
+- **Unlocked `-sm tensor` prefill fusions**: `GGML_META_GRAPH_OPT=1` forwards `graph_optimize`
+  through `ggml-backend-meta.cpp` (enabling `moe_weighted_reduction` on all 47 MoE layers);
+  `GGML_CUDA_TOPK_MOE_PREFILL=1` adds `logits/bias -> weights` alloc deps so
+  `topk_moe_sorted_gcn` fuses on prefill batches; `GGML_CUDA_SHEXP_GATE_FUSE=2` vectorizes
+  `shexp_gate_add` with `float4` up to 2,048 tokens.
+- **PCIe-friendly P2P AllReduce**:
+  - `GGML_CUDA_AR_P2P_PULL=1`: swaps P2P pushes for reads on large payloads (> 128 KB),
+    avoiding slow P2P writes on consumer/riser root complexes (exact, bit-identical).
+  - `GGML_CUDA_AR_P2P_INT8=2` (`=1` block-32, `=2` block-16): packs 256 F32 elements per
+    16-byte-aligned packet (`1.125 B/elem` at `=2`, `-43.75%` PCIe bytes vs BF16), adding
+    **+83 tok/s** on `pp2048` over PCIe Gen3 x4 with essentially zero PPL drift (`1.0013x`).
+  - `GGML_CUDA_HCP_AR_BF16=1`: BF16 wire for persistent decode P2P AllReduce (`23.9 -> 14.7 us`).
+- **Prefill GEMM improvements**: exact partial-K block skip, `GQ_B64` in `GQ_HALVES`, and
+  `float4` `gcn_q8x_quantize4` in `gcn-q8-gemm.cu`; `GGML_CUDA_GCN_Q8_V4=1` routes `M >= 1024`
+  `Q8_0` prefill matmuls to `gcn_kq4_gemm<Q8_0>`; F32 split-K (`K >= 8192`) and single-row
+  BF16 tile fixes.
+
+## Hardware & tuning notes
+
+- **PCIe topology**: tested on 4x MI50 32 GB behind a PCIe Gen4 slot split through a Gen3 x4
+  riser. `GGML_CUDA_AR_P2P_PULL=1`, `GGML_CUDA_AR_P2P_INT8=2`, and `GGML_CUDA_HCP_AR_BF16=1`
+  are safe on faster Gen4 x8/x16 links too, though their relative gain is largest when PCIe
+  bandwidth is the bottleneck.
+- **Layer split (`LLAMA_TP_LAYER_SPLIT`)**: with MTP enabled, Pair 1 (`GPUs 2,3`) also copies
+  `t_h_nextn` (`res_hc`) to host per ubatch and runs `blk.48` draft prefill, so `23,25`
+  (`24 / 24+out` layers) balances the MTP server best (`serve-qfn.sh` default). Without a
+  drafter (`llama-bench` or `DRAFT=none`), `21,27` (`22 / 26+out`) is faster.
+- **Other models**: all existing Castagna Veloce model guides remain under
+  [docs/models/](docs/models/README.md) (Qwen3.8 Flash-Next `UD-Q4_K_XL`, DeepSeek V4 Flash,
+  GLM-5.3-Flash, Qwen3.8 27B, DeepSeek V4.1 Flash).
+- **Clocks & cooling**: MI50 cards are passively cooled and need dedicated front-to-back airflow.
+  Pinning clocks (`echo high | sudo tee /sys/class/drm/card*/device/power_dpm_force_performance_level`)
+  avoids ramp latency between draft and verify steps.
 
 ## License
 
-Castagna Veloce is a fork of llama.cpp and keeps its [MIT license](LICENSE). The MI50-specific
-changes are MIT licensed as well. Model weights are not included and keep their publishers'
-licenses.
+Porcino Motorino is a fork of Castagna Veloce and llama.cpp and keeps the [MIT license](LICENSE).
+Model weights are not included and keep their publishers' licenses.
 
-Castagna Veloce is not affiliated with or endorsed by AMD. AMD, Instinct and Radeon are
-trademarks of Advanced Micro Devices, Inc.
+Not affiliated with or endorsed by AMD. AMD, Instinct and Radeon are trademarks of Advanced
+Micro Devices, Inc.
 
 ## Acknowledgements
 
-- [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp), the base of everything here.
-- [danielhanchen](https://github.com/ggml-org/llama.cpp/pull/28243) for the Qwen3.8
-  Flash-Next MTP draft head, the branch this fork started from.
-- [timkhronos](https://github.com/ggml-org/llama.cpp/pull/27773) for GLM-5.3-Flash support,
-  ported here from an earlier revision.
-- [smalinin/llama.cpp](https://github.com/smalinin/llama.cpp/tree/my_build_deepseek41) for
-  DeepSeek V4.1 support (the `deepseek41` model and its vision encoder), ported here from an
-  earlier revision.
-- [antirez](https://github.com/antirez/ds4) for the DeepSeek V4 Flash GGUFs and the DSpark
-  drafter.
-- [Unsloth](https://huggingface.co/unsloth) for the GLM-5.3-Flash and Qwen3.8 GGUFs,
-  [vcruz305](https://huggingface.co/vcruz305/DeepSeek-V4.1-Flash-GGUF) for the DeepSeek V4.1
-  Flash GGUF, and [smalinin](https://huggingface.co/smalinin/DeepSeek-V4.1-Flash-GGUF) for its
-  vision projector.
-- [gufo](https://github.com/gufo-org/gufo), the Strix Halo engine whose landing page this one
-  follows.
+- [Castagna Veloce](https://github.com/benpeterson40/castagna-veloce) (`benpeterson40`), the
+  MI50 (`gfx906`) inference engine and persistent-kernel architecture this fork builds on.
+- [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp), the foundation underneath.
+- [SC117](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF) for the
+  Qwen3.8 Flash-Next `IQ3_S` GSQ, MTP `Q8_0`, and `mmproj` GGUFs.
+- [danielhanchen](https://github.com/ggml-org/llama.cpp/pull/28243) for Qwen3.8 Flash-Next
+  MTP draft head support, and all upstream contributors credited in Castagna Veloce.
+- [the gfx906 discord](https://discord.gg/ukcgqjQXsP) for the inspiring environment.
