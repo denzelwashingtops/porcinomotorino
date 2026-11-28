@@ -601,6 +601,125 @@ static bool kqmv1_ok(const ggml_tensor * src0, const int64_t N) {
     return env1 == 2 || N <= 2 || (N == 3 && src0->type == GGML_TYPE_Q5_K && src0->ne[1]*K >= 16*1024*1024);
 }
 
+// sign-extend 4 packed 6-bit values in [0..63] minus 32
+static __device__ __forceinline__ int kqmv_q6k_sub32(const uint32_t v) {
+    const uint32_t vx = v ^ 0x20202020u;
+    const uint32_t sb = vx & 0x20202020u;
+    return (int) (vx | (sb << 1) | (sb << 2));
+}
+
+static __device__ __forceinline__ uint32_t kqmv_ld_u16x2(const char * p) {
+    return (uint32_t) (*(const uint16_t *) p) | ((uint32_t) (*(const uint16_t *) (p + 2)) << 16);
+}
+
+static __device__ __forceinline__ float kqmv_row16_sum(float v) {
+#if defined(__GFX9__)
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x141, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x140, 0xF, 0xF, false));
+#else
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        v += __shfl_xor(v, off, 16);
+    }
+#endif
+    return v;
+}
+
+// Large-M Q6_K matvec (e.g. LM head 124160x2560, 1..4 tokens): 16 lanes/row, 4 rows/wave, 4 blocks/CU,
+// staging int4 activations in LDS for ds_read_b128 and decoding weights once for all NT tokens.
+template <int NT>
+__launch_bounds__(256)
+static __global__ void gcn_kq_mv_q6k(const char * __restrict__ W, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
+        const int K, const int M, const int64_t w_stride, const int64_t y_stride, const int64_t d_stride,
+        const float * add, const int64_t a_stride) {
+    const int nyb = K / QK8_1;
+    const int nsb = K / QK_K;
+    extern __shared__ int4 q6k_smem[];
+    int4  * yq = q6k_smem;
+    float * yd = (float *) (yq + NT*2*nyb);
+    for (int i = threadIdx.x; i < NT*nyb; i += 256) {
+        const int t = i / nyb;
+        const int j = i - t*nyb;
+        const block_q8_1 * bq = y + (int64_t) t*y_stride + j;
+        const int * src = (const int *) bq;
+        yq[(t*nyb + j)*2 + 0] = make_int4(src[1], src[2], src[3], src[4]);
+        yq[(t*nyb + j)*2 + 1] = make_int4(src[5], src[6], src[7], src[8]);
+        yd[t*nyb + j] = __low2float(bq->ds);
+    }
+    __syncthreads();
+
+    const int lane = threadIdx.x & 63;
+    const int wave = threadIdx.x >> 6;
+    const int l16 = lane & 15, ii = l16 & 7, sb0 = l16 >> 3;
+    const int half_sb = ii >> 2, hi32 = (ii >> 1) & 1, is = ii & 1;
+    const int sc_off = 192 + 8*half_sb + 2*hi32 + is;
+    const int ql_off = 16*ii;
+    const int qh_off = 128 + 32*half_sb + 16*is;
+    const int xk_lo = 4*half_sb + hi32, xk_hi = xk_lo + 2;
+    const int hsh_lo = 2*hi32, hsh_hi = hsh_lo + 4;
+
+    for (int r = (blockIdx.x*4 + wave)*4 + (lane >> 4); r < M; r += gridDim.x*16) {
+        const char * rowp = W + (int64_t) r*w_stride;
+        float acc[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            acc[t] = 0.0f;
+        }
+#pragma unroll 1
+        for (int sb = sb0; sb < nsb; sb += 2) {
+            const char * b = rowp + sb*(int) sizeof(block_q6_K);
+            uint32_t ql[4], qh[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                ql[j] = kqmv_ld_u16x2(b + ql_off + 4*j);
+                qh[j] = kqmv_ld_u16x2(b + qh_off + 4*j);
+            }
+            const int sc0 = (int) (*(const int8_t *) (b + sc_off));
+            const int sc1 = (int) (*(const int8_t *) (b + sc_off + 4));
+            const float d = __half2float(__ushort_as_half(*(const uint16_t *) (b + 208)));
+            int v_lo[4], v_hi[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v_lo[j] = kqmv_q6k_sub32(( ql[j]       & 0x0F0F0F0Fu) | (((qh[j] >> hsh_lo) & 0x03030303u) << 4));
+                v_hi[j] = kqmv_q6k_sub32(((ql[j] >> 4) & 0x0F0F0F0Fu) | (((qh[j] >> hsh_hi) & 0x03030303u) << 4));
+            }
+            const int ja = 8*sb + xk_lo, jb = 8*sb + xk_hi;
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const int4 ya = yq[(t*nyb + ja)*2 + is];
+                const int4 yb = yq[(t*nyb + jb)*2 + is];
+                int dA = 0, dB = 0;
+                dA = ggml_cuda_dp4a(v_lo[0], ya.x, dA);
+                dA = ggml_cuda_dp4a(v_lo[1], ya.y, dA);
+                dA = ggml_cuda_dp4a(v_lo[2], ya.z, dA);
+                dA = ggml_cuda_dp4a(v_lo[3], ya.w, dA);
+                dB = ggml_cuda_dp4a(v_hi[0], yb.x, dB);
+                dB = ggml_cuda_dp4a(v_hi[1], yb.y, dB);
+                dB = ggml_cuda_dp4a(v_hi[2], yb.z, dB);
+                dB = ggml_cuda_dp4a(v_hi[3], yb.w, dB);
+                acc[t] += d*(yd[t*nyb + ja]*(float) (dA*sc0) + yd[t*nyb + jb]*(float) (dB*sc1));
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float v = kqmv_row16_sum(acc[t]);
+            if (l16 == 0) {
+                dst[(int64_t) t*d_stride + r] = add ? v + add[(int64_t) t*a_stride + r] : v;
+            }
+        }
+    }
+}
+
+static bool kqmv_q6k_ok(const ggml_tensor * src0, const int64_t N) {
+    static const bool en = [] { const char * e = getenv("GGML_CUDA_GCN_Q6K_MV"); return e && atoi(e) != 0; }();
+    const int64_t K = src0->ne[0], M = src0->ne[1];
+    const size_t smem = (size_t) N*(K + (K/QK8_1)*sizeof(float));
+    return en && src0->type == GGML_TYPE_Q6_K && N >= 1 && N <= 4 && K >= 512 && K % QK_K == 0 && M >= 4096 &&
+        smem <= 16*1024;
+}
+
 static bool kqmv_type_ok(const ggml_type t) {
     return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_IQ4_XS;
 }
@@ -617,7 +736,8 @@ bool ggml_cuda_gcn_kq_matvec_supported(int cc, const ggml_tensor * src0, const g
     // GGML_CUDA_GCN_KQ_MV=2: every supported shape (experiments)
     const bool small_lds = (double) N*K*1.375 <= 24*1024;
     const bool mv1 = kqmv1_ok(src0, N);
-    const bool win = env == 2 || mv1 || K <= 1024 || (src0->type == GGML_TYPE_IQ4_XS && small_lds) ||
+    const bool q6m = kqmv_q6k_ok(src0, N);
+    const bool win = env == 2 || mv1 || q6m || K <= 1024 || (src0->type == GGML_TYPE_IQ4_XS && small_lds) ||
         (src0->type == GGML_TYPE_Q4_K && N >= 2 && M >= 4096 && small_lds);
     return env && win && GGML_CUDA_CC_IS_GCN(cc) && kqmv_type_ok(src0->type) && N >= 1 && N <= 4 && K % QK_K == 0 &&
         K <= 32768 && src0->ne[1] <= INT_MAX && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
@@ -653,6 +773,23 @@ void ggml_cuda_gcn_kq_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor 
     if (kqmv1_ok(src0, N)) {
         kqmv1_launch<false>(src0->type, (const char *) src0->data, nullptr, yq, (float *) dst->data, (int) (K / QK_K), M, src0->nb[1],
             ys, ds, (int) N, ctx.stream());
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    if (kqmv_q6k_ok(src0, N)) {
+        const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+        const dim3 grid((unsigned) std::min<int64_t>((M + 15)/16, 4*nsm));
+        const size_t smem = (size_t) N*(K + (K/QK8_1)*sizeof(float));
+        cudaStream_t stream = ctx.stream();
+#define KQMV_Q6K(NT_) gcn_kq_mv_q6k<NT_><<<grid, 256, smem, stream>>>((const char *) src0->data, yq, (float *) dst->data, \
+            (int) K, (int) M, src0->nb[1], ys, ds, add ? (const float *) add->data : nullptr, as)
+        switch (N) {
+            case 1: KQMV_Q6K(1); break;
+            case 2: KQMV_Q6K(2); break;
+            case 3: KQMV_Q6K(3); break;
+            default: KQMV_Q6K(4); break;
+        }
+#undef KQMV_Q6K
         CUDA_CHECK(cudaGetLastError());
         return;
     }

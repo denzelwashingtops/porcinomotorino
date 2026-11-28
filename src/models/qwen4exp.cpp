@@ -348,13 +348,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     ggml_tensor * gate = build_lora_mm(w_up, lo);
     cb(gate, "hc_gate", il);
 
+    static const bool head_fuse = [] { const char * e = getenv("LLAMA_QWEN4_HEAD_FUSE"); return e && atoi(e) != 0; }();
     ggml_tensor * mixed = nullptr;
-    if (cparams.fused_dsv4_hc_pre && il >= 0) {
+    if (cparams.fused_dsv4_hc_pre && (il >= 0 || head_fuse)) {
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
                 ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
-        res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        if (il >= 0) {
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
+        }
     } else {
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
         gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
@@ -436,8 +439,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
                 "the indexer cache must track the attention cache cell for cell");
     }
 
+    static const bool head_fuse = [] { const char * e = getenv("LLAMA_QWEN4_HEAD_FUSE"); return e && atoi(e) != 0; }();
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = (head_fuse && n_outputs == n_tokens) ? nullptr : build_inp_out_ids();
 
     ggml_tensor * ple_emb = nullptr;
     if (hparams.ple_n_heads > 0) {
@@ -584,8 +588,9 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
 
     res->add_input(std::move(inp));
 
+    static const bool head_fuse = [] { const char * e = getenv("LLAMA_QWEN4_HEAD_FUSE"); return e && atoi(e) != 0; }();
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = (head_fuse && n_outputs == n_tokens) ? nullptr : build_inp_out_ids();
 
     auto * inp_attn = build_attn_inp_kv();
 

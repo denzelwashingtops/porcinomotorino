@@ -367,3 +367,139 @@ bool ggml_cuda_gcn_f32_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor
     CUDA_CHECK(cudaGetLastError());
     return true;
 }
+
+static __device__ __forceinline__ float bf16mv_wave_sum(float v) {
+#if defined(__GFX9__)
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0xB1, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x141, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x140, 0xF, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x142, 0xA, 0xF, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x143, 0xC, 0xF, false));
+    return __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), 63));
+#else
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1) {
+        v += __shfl_xor(v, off, 64);
+    }
+    return v;
+#endif
+}
+
+// Dense BF16 x F32 matvec for 1..4 tokens on GCN: stage F32 activations in LDS once per block,
+// stream coalesced 16-byte BF16 weight chunks across rotated K steps with exact F32 sums.
+template <int NT, int NW, int R>
+__launch_bounds__(64 * NW)
+static __global__ void gcn_bf16_mv(const char * __restrict__ W, const float * __restrict__ y, float * __restrict__ dst,
+        const int K, const int M, const int64_t w_stride, const int64_t y_stride, const int64_t d_stride) {
+    extern __shared__ float4 bf16mv_ys[];
+    const int nc4 = K >> 2;
+    const int nc8 = K >> 3;
+    const int tid = threadIdx.x;
+    for (int t = 0; t < NT; ++t) {
+        const float4 * yt = (const float4 *) (y + (int64_t) t * y_stride);
+        for (int c = tid; c < nc4; c += 64 * NW) {
+            bf16mv_ys[t * nc4 + c] = yt[c];
+        }
+    }
+    __syncthreads();
+
+    const int lane = tid & 63;
+    const int wave = tid >> 6;
+    const int ns = (nc8 + 63) >> 6;
+    for (int row0 = (blockIdx.x * NW + wave) * R; row0 < M; row0 += gridDim.x * NW * R) {
+        const uint4 * wr[R];
+        float acc[R][NT];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            wr[r] = (const uint4 *) (W + (int64_t) min(row0 + r, M - 1) * w_stride);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                acc[r][t] = 0.0f;
+            }
+        }
+        const int rot = (row0 / R) % ns;
+#pragma unroll 1
+        for (int s0 = 0; s0 < ns; ++s0) {
+            const int sc = s0 + rot < ns ? s0 + rot : s0 + rot - ns;
+            const int c = sc * 64 + lane;
+            if (c >= nc8) {
+                continue;
+            }
+            uint4 q[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                q[r] = wr[r][c];
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4 a = bf16mv_ys[t * nc4 + 2 * c];
+                const float4 b = bf16mv_ys[t * nc4 + 2 * c + 1];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    float s = acc[r][t];
+                    s = fmaf(__uint_as_float(q[r].x << 16), a.x, s);
+                    s = fmaf(__uint_as_float(q[r].x & 0xFFFF0000u), a.y, s);
+                    s = fmaf(__uint_as_float(q[r].y << 16), a.z, s);
+                    s = fmaf(__uint_as_float(q[r].y & 0xFFFF0000u), a.w, s);
+                    s = fmaf(__uint_as_float(q[r].z << 16), b.x, s);
+                    s = fmaf(__uint_as_float(q[r].z & 0xFFFF0000u), b.y, s);
+                    s = fmaf(__uint_as_float(q[r].w << 16), b.z, s);
+                    s = fmaf(__uint_as_float(q[r].w & 0xFFFF0000u), b.w, s);
+                    acc[r][t] = s;
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (row0 + r < M) {
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const float v = bf16mv_wave_sum(acc[r][t]);
+                    if (lane == 0) {
+                        dst[(int64_t) t * d_stride + row0 + r] = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+bool ggml_cuda_gcn_bf16_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    static const bool env = [] { const char * e = getenv("GGML_CUDA_GCN_BF16_MV"); return e && atoi(e) != 0; }();
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int64_t K = src0->ne[0], M = src0->ne[1], N = src1->ne[1];
+    if (!env || !GGML_CUDA_CC_IS_GCN(cc) || src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_F32 ||
+            dst->type != GGML_TYPE_F32 || N < 1 || N > 4 || K < 64 || K % 8 != 0 || M < 1 || M > INT_MAX ||
+            (size_t) N * (size_t) K * sizeof(float) > 48 * 1024 ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            src0->nb[0] != sizeof(ggml_bf16_t) || src0->nb[1] % 16 != 0 || ((uintptr_t) src0->data) % 16 != 0 ||
+            src1->nb[0] != sizeof(float) || (N > 1 && src1->nb[1] % 16 != 0) || ((uintptr_t) src1->data) % 16 != 0 ||
+            dst->nb[0] != sizeof(float) || (N > 1 && dst->nb[1] % sizeof(float) != 0) || ggml_cuda_is_f16_inplace(ctx, src1)) {
+        return false;
+    }
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    const size_t smem = (size_t) N * (size_t) K * sizeof(float);
+    const int nw = smem > 32 * 1024 ? 16 : 8;
+    const int r  = M >= 2048 ? 2 : 1;
+    const int max_blocks = nw == 16 ? nsm : 2 * nsm;
+    const unsigned nb = (unsigned) std::min<int64_t>((M + (int64_t) nw * r - 1) / ((int64_t) nw * r), max_blocks);
+    const int64_t ys = N > 1 ? src1->nb[1] / sizeof(float) : 0;
+    const int64_t ds = N > 1 ? dst->nb[1] / sizeof(float) : 0;
+    cudaStream_t stream = ctx.stream();
+#define BF16MV_GO(NT_, NW_, R_) gcn_bf16_mv<NT_, NW_, R_><<<nb, 64 * (NW_), smem, stream>>>( \
+        (const char *) src0->data, (const float *) src1->data, (float *) dst->data, (int) K, (int) M, src0->nb[1], ys, ds)
+#define BF16MV_R(NT_, NW_) do { if (r == 2) { BF16MV_GO(NT_, NW_, 2); } else { BF16MV_GO(NT_, NW_, 1); } } while (0)
+#define BF16MV(NT_) do { if (nw == 16) { BF16MV_R(NT_, 16); } else { BF16MV_R(NT_, 8); } } while (0)
+    switch (N) {
+        case 1:  BF16MV(1); break;
+        case 2:  BF16MV(2); break;
+        case 3:  BF16MV(3); break;
+        default: BF16MV(4); break;
+    }
+#undef BF16MV
+#undef BF16MV_R
+#undef BF16MV_GO
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}

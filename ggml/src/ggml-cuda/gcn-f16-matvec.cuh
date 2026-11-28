@@ -19,3 +19,5 @@ struct ggml_cuda_f16mv_list {
 bool ggml_cuda_gcn_f16_matvec_multi(ggml_backend_cuda_context & ctx, const ggml_tensor * const * mms, int n);
 // GCN dense F32 x F32 matvec for 1..4 tokens and 65..8192 rows (e.g. MoE routers): coalesced 16-byte loads, K split over waves
 bool ggml_cuda_gcn_f32_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+// GCN dense BF16 x F32 matvec for 1..4 tokens (GGML_CUDA_GCN_BF16_MV=1): LDS-staged f32 activations, coalesced 16-byte BF16 loads
+bool ggml_cuda_gcn_bf16_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

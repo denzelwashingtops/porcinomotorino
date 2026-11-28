@@ -3576,6 +3576,9 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (ggml_cuda_gcn_f16_matvec(ctx, src0, src1, dst)) {
         return;
     }
+    if (ggml_cuda_gcn_bf16_matvec(ctx, src0, src1, dst)) {
+        return;
+    }
     if (ggml_cuda_gcn_f32_matvec(ctx, src0, src1, dst)) {
         return;
     }

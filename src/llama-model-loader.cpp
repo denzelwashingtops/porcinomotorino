@@ -1140,9 +1140,10 @@ bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_ten
 // LLAMA_HC_Q8=1: hyper-connection down / up as Q8_0, inject as F32. LLAMA_BF16_F32=1 (exact): shared-expert gate, GDN alpha / beta.
 // LLAMA_SHEXP_Q8=1: shared-expert gate / up as Q8_0 and the router as F32 (the persistent shared-expert stage; needs the other two).
 static ggml_type llama_load_type(llm_arch arch, llm_tensor tensor, const ggml_tensor * t) {
-    static const bool hc_q8    = [] { const char * e = getenv("LLAMA_HC_Q8");    return e && atoi(e) != 0; }();
-    static const bool bf16_f32 = [] { const char * e = getenv("LLAMA_BF16_F32"); return e && atoi(e) != 0; }();
-    static const bool shexp_q8 = [] { const char * e = getenv("LLAMA_SHEXP_Q8"); return e && atoi(e) != 0; }();
+    static const bool hc_q8      = [] { const char * e = getenv("LLAMA_HC_Q8");      return e && atoi(e) != 0; }();
+    static const int  hc_head_q8 = [] { const char * e = getenv("LLAMA_HC_HEAD_Q8"); return e ? atoi(e) : 0; }();
+    static const bool bf16_f32   = [] { const char * e = getenv("LLAMA_BF16_F32");   return e && atoi(e) != 0; }();
+    static const bool shexp_q8   = [] { const char * e = getenv("LLAMA_SHEXP_Q8");   return e && atoi(e) != 0; }();
     if (arch != LLM_ARCH_QWEN4EXP) {
         return t->type;
     }
@@ -1155,9 +1156,12 @@ static ggml_type llama_load_type(llm_arch arch, llm_tensor tensor, const ggml_te
         case LLM_TENSOR_HC_FFN_DOWN:
         case LLM_TENSOR_HC_FFN_UP:
             return hc_q8 && is_float && q8_ok ? GGML_TYPE_Q8_0 : t->type;
+        case LLM_TENSOR_HC_HEAD_DOWN:
+        case LLM_TENSOR_HC_HEAD_UP:
+            return hc_head_q8 > 0 && is_float && q8_ok ? GGML_TYPE_Q8_0 : t->type;
         case LLM_TENSOR_HC_ATTN_INJECT:
         case LLM_TENSOR_HC_FFN_INJECT:
-            return hc_q8 && is_float ? GGML_TYPE_F32 : t->type;
+            return (hc_q8 && is_float) || (hc_head_q8 >= 2 && t->type == GGML_TYPE_Q8_0) ? GGML_TYPE_F32 : t->type;
         case LLM_TENSOR_FFN_GATE_INP_SHEXP:
         case LLM_TENSOR_SSM_ALPHA:
         case LLM_TENSOR_SSM_BETA:
