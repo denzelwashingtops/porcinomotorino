@@ -2625,8 +2625,12 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         // K >= 8192 (Qwen3.8-Flash-Next with BF16 hyper-connection weights, the 320 x 10240 down projection at 320 tokens):
         // slices of 512, ks 4 728 us, 8 876, 10 762, 16 713, 20 676, 40 672, 80 788. GGML_CUDA_F32_SPLITK_KS=n forces ks.
         static const int ks_env = [] { const char * e = getenv("GGML_CUDA_F32_SPLITK_KS"); return e ? atoi(e) : 0; }();
-        const int ks = ks_env > 0 ? ks_env : n_out <= 600*1024 ? (ne10 >= 8192 && ne10 % 512 == 0 ? (int) (ne10/512) : 8) :
-                       n_out <= 2304*1024 ? 4 : 1;
+        int ks = ks_env > 0 ? ks_env : n_out <= 600*1024 ? (ne10 >= 8192 && ne10 % 512 == 0 ? (int) (ne10/512) : 8) :
+                 n_out <= 2304*1024 ? 4 : 1;
+        // fallback when K is not a multiple of 128*ks (e.g. K=2560 -> ks=5)
+        if (ks_env == 0 && ks > 1 && ne10 % (128*ks) != 0) {
+            ks = (ne10 % (128*5) == 0) ? 5 : (ne10 % (128*4) == 0) ? 4 : (ne10 % (128*2) == 0) ? 2 : 1;
+        }
         if (splitk32_env && GGML_CUDA_CC_IS_GCN(cc) && ks > 1 && ne10 >= 1024 && ne10 % (128*ks) == 0 && ne11 >= 2) {
             const int64_t kk = ne10/ks;
             ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) ks*n_out);

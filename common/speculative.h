@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "common.h"
+#include "sampling.h"
 
 struct common_speculative;
 
@@ -72,6 +73,14 @@ struct common_speculative_draft_params {
 
     // the generated draft from the last _draft() call
     llama_tokens * result;
+
+    // optional target sampling params for lossless speculative rejection sampling (LLAMA_SPEC_REJ_SAMPLE=1)
+    float    draft_temp  = 0.0f;
+    int32_t  draft_top_k = 40;
+    float    draft_top_p = 1.0f;
+    float    draft_min_p = 0.0f;
+    uint32_t draft_seed  = LLAMA_DEFAULT_SEED;
+    std::vector<common_draft_dist> * result_dists = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

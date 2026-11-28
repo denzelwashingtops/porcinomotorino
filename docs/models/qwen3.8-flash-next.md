@@ -5,7 +5,8 @@ attention, plus a vision tower. It runs on 4 MI50 32 GB cards with its MTP head 
 in three profiles:
 
 - **IQ3_S 256K profile (Porcino Motorino)**: 3-bit i-quant (~78 GB), full 256K context + MTP +
-  vision, 91.0 tok/s plain decode, 140 tok/s with MTP, 1,571-1,656 tok/s prompt processing.
+  vision, 91.0 tok/s plain decode, 139-143 tok/s with MTP (122 tok/s in Web UI `temp=0.8`
+  chat), 1,638-1,698 tok/s prompt processing.
 - **UD-Q4_K_XL decode profile (Castagna Veloce)**: 4-bit K-quant (~111 GB), 32K context,
   119.0 tok/s with MTP (79.5 plain), 1,939 tok/s prompt processing.
 - **UD-Q4_K_XL prefill profile (Castagna Veloce)**: layer split for long prompts at 4 bits,
@@ -17,7 +18,7 @@ in three profiles:
 | --- | --- |
 | Cards | 4x MI50 32 GB (two TP2 pairs, tested on a PCIe Gen3 x4 riser) |
 | Weights | [SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF): `IQ3_S/` (78.09 GiB, 2 split files), `mtp-Qwen3.8-Flash-Next-Q8_0.gguf`, `mmproj-Qwen3.8-Flash-Next-BF16.gguf` |
-| Speed | `llama-bench` (`-ub 320`): **1,571 tok/s** pp2048 (**1,601** with `split 21,27`, **1,656** at `-ub 512`), **91.0 tok/s** plain decode (`tg128`). `llama-server` (8-prompt suite, `-c 262144` + MTP + vision): **138.6-140.3 tok/s** (`22.4 ms/step`), **1,001 tok/s** prompt. |
+| Speed | `llama-bench` (`-ub 320`): **1,638 tok/s** pp2048 (**1,672** with `split 21,27`, **1,698** at `-ub 512`), **91.0 tok/s** plain decode (`tg128`). `llama-server` (`-c 262144` + MTP + vision): **139.2-142.9 tok/s** greedy (`22.4 ms/step`), **122.0 tok/s** Web UI `temp=0.8` chat (`22.1 ms/step`), **1,036 tok/s** 8-prompt avg (**1,070 tok/s** 2,930-tok prompt at `-ub 512`). |
 | Context | 256K (`-c 262144`) |
 
 > Built and tested specifically for SC117's `IQ3_S` GSQ quant. Other Qwen3.8 Flash-Next GGUFs
@@ -46,7 +47,8 @@ LLAMA_HC_Q8=1 LLAMA_BF16_F32=1 LLAMA_SHEXP_Q8=1 GGML_CUDA_HCP_MOE_IQ=1 GGML_CUDA
 GGML_CUDA_HCP_OUT_FUSE=1 GGML_GDN_CONV_FAST=1 LLAMA_FAST_SAMPLE=1 \
 GGML_CUDA_GCN_Q6K_MV=1 LLAMA_QWEN4_HEAD_FUSE=1 LLAMA_HC_HEAD_Q8=2 GGML_CUDA_GCN_BF16_MV=1 GGML_GDN_DEC_NT=1 GGML_CUDA_HCP_AR_BF16=1 \
 GGML_META_GRAPH_OPT=1 GGML_CUDA_TOPK_MOE_PREFILL=1 GGML_CUDA_SHEXP_GATE_FUSE=2 GGML_CUDA_AR_P2P_INT8=2 \
-GGML_CUDA_GCN_KQ_MOE_IQ2S_BN16=1 GGML_CUDA_GCN_Q8_V4=1 GGML_CUDA_GCN_MOE_OUT16=1 \
+GGML_CUDA_GCN_KQ_MOE_IQ2S_BN16=1 GGML_CUDA_GCN_KQ_MOE_FUSE_GU=1 GGML_CUDA_GCN_Q8_V4=1 GGML_CUDA_GCN_Q8_64=1 \
+GGML_CUDA_GCN_MOE_OUT16=1 LLAMA_SPEC_REJ_SAMPLE=1 \
 ./build/bin/llama-server \
   -m models/QFNAb/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-00001-of-00002.gguf \
   -ngl 999 -fa on -sm tensor -b 2048 -ub 320 -c 262144 --jinja -np 1 \
@@ -71,7 +73,8 @@ All switches below default to off (`0`).
 | `GGML_CUDA_HCP_OUT_FUSE=1` | Fused GDN gated norm / Attn gate + `Q8_0` output GEMV + `float4` P2P push (`=2` skips push). | `tg128` +1.3 tok/s, MTP `-0.59 ms/step`. |
 | `GGML_GDN_CONV_FAST=1` | Skip false-positive deferred-state barriers + coalesced LDS staging for GDN conv decode. | Exact (100.000% same top-1, 8/8 identical outputs). |
 | `GGML_GDN_DEC_NT=1` | Compact LDS + non-temporal rollback-state stores for `T=2..4` GDN verify recurrence. | Exact (`0.000000` KLD). |
-| `LLAMA_FAST_SAMPLE=1` | Chunked argmax (`temp <= 0`) and min-heap top-k (`top_k <= 256`) on CPU verify sampling. | Bit-identical greedy and non-greedy outputs. |
+| `LLAMA_FAST_SAMPLE=1` | Chunked argmax (`temp <= 0`) and min-heap top-k (`top_k <= 256`) on CPU verify sampling. | Bit-identical greedy and non-greedy outputs; stays active with `reasoning_control: true` unless budget forcing is triggered. |
+| `LLAMA_SPEC_REJ_SAMPLE=1` | Lossless speculative rejection sampling for `temp > 0` (`min(1, p/q)` accept, `max(0, p - q)` residual resample). | Exact target distribution; Web UI `temp=0.8` chat `108.6 -> 122.0 tok/s` (`48.7% -> 56.3%` acceptance). |
 | `GGML_CUDA_GCN_Q6K_MV=1` | Coalesced `Q6_K` large-M decode matvec (`N=1..4`, 0 spills) for the LM head. | Exact (`0.000001` KLD, 100.000% same top-1). |
 | `GGML_CUDA_GCN_BF16_MV=1` | LDS-staged coalesced `BF16` decode matvec for `blk.1` PLE projections. | `-0.22 ms/step` on MTP verify. |
 | `LLAMA_QWEN4_HEAD_FUSE=1` | Fuse `model.hc_head` and `nextn.hc_head` into `hc-persist`, skip identity `inp_out_ids`. | Pair with `LLAMA_HC_HEAD_Q8=2`. |
@@ -80,7 +83,9 @@ All switches below default to off (`0`).
 | `GGML_CUDA_TOPK_MOE_PREFILL=1` | Add `logits/bias -> weights` alloc deps so `topk_moe_sorted_gcn` fuses on prefill batches. | Exact (`pp2048` +13 tok/s). |
 | `GGML_CUDA_SHEXP_GATE_FUSE=2` | `float4` vectorized `shexp_gate_add` fusion up to `N <= 2048`. | `pp2048` +5 tok/s. |
 | `GGML_CUDA_GCN_KQ_MOE_IQ2S_BN16=1` | `BN=16` (14.8 KiB LDS, 4 blocks/CU) prefill MoE tile for `IQ2_S` experts. | Exact (`pp2048` +14 tok/s). |
+| `GGML_CUDA_GCN_KQ_MOE_FUSE_GU=1` | Single-launch fused gate/up prefill MoE kernel for `IQ2_S` (`BN=16`, 51 VGPRs, 0 spills, 4 blocks/CU). | Exact (`pp2048` +5 tok/s). |
 | `GGML_CUDA_GCN_Q8_V4=1` | Route `M >= 1024` `Q8_0` prefill matmuls (`ssm_out`/`wo`) to `gcn_kq4_gemm<Q8_0>`. | Use `=2` to route all `Q8_0` at `-ub 512`. |
+| `GGML_CUDA_GCN_Q8_64=1` | Zero-spill `64x64` `gcn_q8_gemm64<MIX>` tile (83 VGPRs, 3 blocks/CU, exact fit on `M=320`) for HC down/up and shared-expert `Q8_0` prefill GEMMs (`=2` GEMM only, `=3` `hc_up` mix only). | Exact (`pp2048` +44.5 tok/s). |
 | `LLAMA_TP_LAYER_SPLIT=23,25` | Assigns `24` target layers to Pair 0 and `24+out` to Pair 1. | Best for MTP server (`+19 tok/s` on 2,930-tok prompts); use `21,27` (`22/26+out`) without MTP. |
 
 #### Approximate switches (minor rounding / quantized wire, KLD-verified)

@@ -9,6 +9,7 @@
 #   DRAFT=none ./serve-qfn.sh                   # disable MTP speculative decoding
 #   MMPROJ=none ./serve-qfn.sh                  # disable vision projector
 #   AR_INT8=0 ./serve-qfn.sh                    # BF16 prefill AllReduce wire (exact vs INT8)
+#   UBATCH=512 ./serve-qfn.sh                   # faster long-prompt prefill (>= 2K tok, +2 GB VRAM/GPU)
 #   REASONING_EFFORT=none ./serve-qfn.sh        # omit xhigh reasoning override
 #   DRY_RUN=1 ./serve-qfn.sh                    # print command without launching
 #   ./serve-qfn.sh --slot-save-path ./cache     # forward extra args to llama-server
@@ -137,8 +138,11 @@ ENV_VARS=(
   "GGML_CUDA_SHEXP_GATE_FUSE=${GGML_CUDA_SHEXP_GATE_FUSE:-2}"
   "GGML_CUDA_AR_P2P_INT8=${GGML_CUDA_AR_P2P_INT8:-$AR_INT8}"
   "GGML_CUDA_GCN_KQ_MOE_IQ2S_BN16=${GGML_CUDA_GCN_KQ_MOE_IQ2S_BN16:-1}"
+  "GGML_CUDA_GCN_KQ_MOE_FUSE_GU=${GGML_CUDA_GCN_KQ_MOE_FUSE_GU:-1}"
   "GGML_CUDA_GCN_Q8_V4=${GGML_CUDA_GCN_Q8_V4:-1}"
+  "GGML_CUDA_GCN_Q8_64=${GGML_CUDA_GCN_Q8_64:-1}"
   "GGML_CUDA_GCN_MOE_OUT16=${GGML_CUDA_GCN_MOE_OUT16:-1}"
+  "LLAMA_SPEC_REJ_SAMPLE=${LLAMA_SPEC_REJ_SAMPLE:-1}"
 )
 
 if [ "${DRY_RUN:-0}" != "0" ]; then

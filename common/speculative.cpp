@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <map>
 #include <cinttypes>
+#include <random>
 
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -1595,6 +1596,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     std::vector<int> len_limit;
     int head_max = 0;
 
+    std::vector<std::mt19937> rej_rng;
+    std::vector<bool> rej_need_seed;
+
     int32_t n_typical() const override { return head_max > 0 ? head_max : n_max; }
 
     llama_batch batch;
@@ -1746,6 +1750,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 this->params.n_max == 1;
         }
         cu_pend.assign(n_seq, {});
+        rej_rng.resize(n_seq);
+        std::random_device rd;
+        for (auto & g : rej_rng) {
+            g.seed(rd());
+        }
+        rej_need_seed.assign(n_seq, true);
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -1773,6 +1783,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) rej_need_seed.size()) {
+            rej_need_seed[seq_id] = true;
+        }
         if (adaptive && seq_id >= 0 && seq_id < (llama_seq_id) len_ctl.size()) {
             len_ctl[seq_id].t_last      = 0;    // do not time the gap across the prompt as a cycle
             len_ctl[seq_id].free_switch = true; // the first decode step rebuilds the target graph anyway
@@ -2164,6 +2177,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             common_batch_add(batch, dp.id_last, dp.pos0, { seq_id }, true);
             std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);
 
+            if (dp.result_dists != nullptr) {
+                dp.result_dists->clear();
+            }
+
             i_last[seq_id] = batch.n_tokens - 1;
 
             if (chain_heads) {
@@ -2221,12 +2238,105 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // LLAMA_MTP_DRAFT_VOCAB is set: the rest is -inf padding) instead of running the sampler chain over the
                 // whole 248K-entry row. Same id and p as common_sampler_sample + get_candidates(top_k 10).
                 static const bool fast_sample = [] { const char * e = getenv("LLAMA_MTP_FAST_SAMPLE"); return !e || atoi(e) != 0; }();
+                static const bool rej_sample  = [] { const char * e = getenv("LLAMA_SPEC_REJ_SAMPLE"); return e && atoi(e) != 0; }();
                 static const int64_t draft_vocab_env = [] { const char * e = getenv("LLAMA_MTP_DRAFT_VOCAB"); return e ? atoll(e) : 0; }();
                 llama_token id  = LLAMA_TOKEN_NULL;
                 float       p_0 = 0.0f;
-                // not with a backend (GPU) sampler for this sequence: the raw logits are then not copied out (layer split
-                // offloads the draft top-k; -sm tensor cannot), and the sampler path reads the backend's result
-                if (fast_sample && backend_chains[seq_id] == nullptr) {
+                auto & dp = dparams.at(seq_id);
+                // stochastic draft distribution q(x) for lossless speculative rejection sampling (temp > 0)
+                if (rej_sample && dp.draft_temp > 0.0f && dp.result_dists != nullptr && backend_chains[seq_id] == nullptr) {
+                    if (rej_need_seed[seq_id]) {
+                        if (dp.draft_seed != LLAMA_DEFAULT_SEED) {
+                            rej_rng[seq_id].seed(dp.draft_seed ^ 0x9e3779b9u);
+                        }
+                        rej_need_seed[seq_id] = false;
+                    }
+                    const float * lg = llama_get_logits_ith(ctx_dft, i_last[seq_id]);
+                    const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
+                    const int32_t nv = draft_vocab_env > 0 && draft_vocab_env < n_vocab ? (int32_t) draft_vocab_env : n_vocab;
+                    const int tk = std::clamp(dp.draft_top_k > 0 ? dp.draft_top_k : 40, 1, 64);
+                    // min-heap over top tk draft logits
+                    float hv[64]; int32_t hi[64]; int nh = 0;
+                    for (int32_t v = 0; v < nv; ++v) {
+                        const float x = lg[v];
+                        if (nh < tk) {
+                            int q = nh++;
+                            while (q > 0) {
+                                const int par = (q - 1) >> 1;
+                                if (hv[par] <= x) { break; }
+                                hv[q] = hv[par]; hi[q] = hi[par]; q = par;
+                            }
+                            hv[q] = x; hi[q] = v;
+                        } else if (x > hv[0]) {
+                            int q = 0;
+                            while (true) {
+                                int l = 2*q + 1, r = l + 1, s = q;
+                                if (l < tk && hv[l] < x) { s = l; }
+                                if (r < tk && hv[r] < (s == q ? x : hv[l])) { s = r; }
+                                if (s == q) { break; }
+                                hv[q] = hv[s]; hi[q] = hi[s]; q = s;
+                            }
+                            hv[q] = x; hi[q] = v;
+                        }
+                    }
+                    std::pair<float, int32_t> top[64];
+                    for (int k = 0; k < nh; ++k) { top[k] = { hv[k], hi[k] }; }
+                    std::sort(top, top + nh, [](const auto & a, const auto & b) { return a.first > b.first; });
+
+                    const float max_l = top[0].first;
+                    float pr[64];
+                    float sum_raw = 0.0f;
+                    for (int k = 0; k < nh; ++k) {
+                        pr[k] = expf(top[k].first - max_l);
+                        sum_raw += pr[k];
+                    }
+                    int keep = nh;
+                    if (dp.draft_top_p > 0.0f && dp.draft_top_p < 1.0f) {
+                        const float lim = dp.draft_top_p * sum_raw;
+                        float cum = 0.0f;
+                        for (int k = 0; k < keep; ++k) {
+                            cum += pr[k];
+                            if (cum >= lim) { keep = k + 1; break; }
+                        }
+                    }
+                    if (dp.draft_min_p > 0.0f) {
+                        const float lim = dp.draft_min_p * pr[0];
+                        int mk = 1;
+                        for (int k = 1; k < keep; ++k) {
+                            if (pr[k] >= lim) { mk = k + 1; } else { break; }
+                        }
+                        keep = mk;
+                    }
+                    const float inv_t = 1.0f / dp.draft_temp;
+                    float qv[64];
+                    double sum_q = 0.0;
+                    for (int k = 0; k < keep; ++k) {
+                        qv[k] = expf((top[k].first - max_l) * inv_t);
+                        sum_q += (double) qv[k];
+                    }
+                    const float inv_q = sum_q > 0.0 ? (float) (1.0 / sum_q) : 1.0f;
+                    for (int k = 0; k < keep; ++k) { qv[k] *= inv_q; }
+
+                    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rej_rng[seq_id]);
+                    int pick = keep - 1;
+                    double cum = 0.0;
+                    for (int k = 0; k < keep; ++k) {
+                        cum += (double) qv[k];
+                        if (cum >= u) { pick = k; break; }
+                    }
+                    id  = top[pick].second;
+                    p_0 = qv[pick];
+
+                    common_draft_dist dd;
+                    dd.q_selected = p_0;
+                    dd.probs.resize(keep);
+                    for (int k = 0; k < keep; ++k) {
+                        dd.probs[k] = { top[k].second, qv[k] };
+                    }
+                    std::sort(dd.probs.begin(), dd.probs.end(),
+                        [](const auto & a, const auto & b) { return a.first < b.first; });
+                    dp.result_dists->push_back(std::move(dd));
+                } else if (fast_sample && backend_chains[seq_id] == nullptr) {
                     const float * lg = llama_get_logits_ith(ctx_dft, i_last[seq_id]);
                     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));
                     const int32_t nv = draft_vocab_env > 0 && draft_vocab_env < n_vocab ? (int32_t) draft_vocab_env : n_vocab;
@@ -2269,7 +2379,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 common_sampler_accept(smpl, id, true);
 
-                auto & dp = dparams.at(seq_id);
                 auto & result = *dp.result;
 
                 result.push_back(id);

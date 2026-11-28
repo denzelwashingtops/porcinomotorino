@@ -15,8 +15,9 @@ weights (`UD-Q4_K_XL`, 111 GiB, 32K context). Dropping to an `IQ3_S` i-quant fre
 of HBM2 for a full 256K context window on 4 cards, but fell off the persistent decode and
 grouped prefill fast paths (~42 tok/s AR decode, ~1,257 tok/s pp2048). Porcino Motorino
 adds native `gfx906` i-quant MoE kernels, persistent megakernel extensions, prefill graph
-fusions, and compressed PCIe P2P all-reduces to bring `IQ3_S` to **91 tok/s AR**,
-**140 tok/s with MTP**, and **1,571-1,656 tok/s prompt processing**.
+fusions, lossless speculative rejection sampling, and compressed PCIe P2P all-reduces to
+bring `IQ3_S` to **91 tok/s AR**, **139-143 tok/s with MTP** (**122 tok/s** in Web UI chat
+at `temp=0.8`), and **1,638-1,698 tok/s prompt processing**.
 
 Every new optimization is opt-in via environment variables (off by default), so all existing
 [Castagna Veloce models and guides](docs/models/README.md) continue to work unchanged.
@@ -42,19 +43,23 @@ with `Qwen3.8-Flash-Next` `IQ3_S` (78.09 GiB, 512 experts, top-10) + `MTP Q8_0` 
 | Benchmark | Castagna Veloce | Porcino Motorino | Gain |
 | --- | ---: | ---: | ---: |
 | Plain decode (`tg128`, `-ub 320`) | 42.5 t/s | **91.0 t/s** | **2.14x (+114%)** |
-| MTP decode (server, `-c 262144`) | ~95.0 t/s* | **138.6-140.3 t/s** | **+47.7%** (`22.4 ms/step`) |
-| Prefill (`pp2048`, `-ub 320`) | 1,256.6 t/s | **1,571.3 t/s** | **+25.0%** |
-| Prefill (`pp2048`, `-ub 320`, `21,27`) | 1,256.6 t/s | **1,601.3 t/s** | **+27.4%** |
-| Prefill (`pp2048`, `-ub 512`, `21,27`) | - | **1,655.8 t/s** | **+31.8%** |
-| MTP prompt (server, `-c 262144`) | 912 t/s** | **1,001 t/s** | **+9.8%** |
+| MTP decode (server, greedy, `-c 262144`) | ~95.0 t/s* | **139.2-142.9 t/s** | **+47-50%** (`22.4 ms/step`) |
+| MTP chat (Web UI, `temp=0.8`) | 108.6 t/s*** | **122.0 t/s** | **+12.3%** (`22.1 ms/step`) |
+| Prefill (`pp2048`, `-ub 320`) | 1,256.6 t/s | **1,637.5 t/s** | **+30.3%** |
+| Prefill (`pp2048`, `-ub 320`, `21,27`) | 1,256.6 t/s | **1,671.7 t/s** | **+33.0%** |
+| Prefill (`pp2048`, `-ub 512`, `21,27`) | - | **1,698.2 t/s** | **+35.1%** |
+| MTP prompt (server, `-c 262144`) | 912 t/s** | **1,036 t/s** | **+13.6%** (`1,070` at `-ub 512`) |
 
-\* After initial i-quant load switches (`0398ae176`, `31.6 ms/step`). \*\* Before prefill passes (`236266145`). `-ub 512` row uses `INT8=1`, `Q8_V4=2`.
+\* After initial i-quant load switches (`0398ae176`, `31.6 ms/step`). \*\* Before prefill passes (`236266145`). \*\*\* Same server before `LLAMA_SPEC_REJ_SAMPLE=1` and `LLAMA_FAST_SAMPLE` reasoning-budget fix (5-prompt Web UI suite, `temp=0.8`, `top_k=40`, `top_p=0.95`, `min_p=0.05`, `reasoning_control=true`).
 
-Quality (`llama-perplexity` KLD vs `236266145` baseline, 12 chunks `-b 512`):
-- Prefill with block-16 `INT8` P2P (`GGML_CUDA_AR_P2P_INT8=2`, default in `serve-qfn.sh`):
-  `PPL(Q)/PPL(base) = 1.00130 +- 0.00622`, `Same top-1 = 92.48%` (vs `1.00250` on BF16 wire).
+Quality (`llama-perplexity` KLD, 12 chunks `-b 512`):
+- Prefill (`INT8=2` + `F32_SPLITK` + `FUSE_GU=1` + `Q8_64=1` vs previous `INT8=2` prefill):
+  `PPL(Q)/PPL(base) = 0.99835 +- 0.00552`, `Same top-1 = 92.61%` (block-16 `INT8` wire vs
+  `236266145` baseline: `1.00130 +- 0.00622`).
 - Decode/verify (`-b 4`, 4 chunks): `Mean KLD = 0.000000`, `Same top-1 = 100.000%` for the
-  prefill additions; overall decode switches verified at `PPL ratio = 1.00053 +- 0.00728`.
+  prefill additions; overall decode switches verified at `PPL ratio = 1.00053 +- 0.00728`;
+  `LLAMA_SPEC_REJ_SAMPLE=1` preserves the exact target sampling distribution (`min(1, p/q)`
+  acceptance with residual resampling `max(0, p - q)`).
 
 ## Quickstart
 
@@ -115,6 +120,7 @@ MODEL_DIR=/mnt/models/QFNAb ./serve-qfn.sh  # custom model directory
 DRAFT=none ./serve-qfn.sh                   # disable MTP speculative decoding (auto-switches split to 21,27)
 MMPROJ=none ./serve-qfn.sh                  # disable vision projector
 AR_INT8=0 ./serve-qfn.sh                    # use BF16 prefill P2P wire instead of block-16 INT8
+UBATCH=512 ./serve-qfn.sh                   # faster long-prompt prefill (>= 2K tok, +2 GB VRAM/GPU)
 DRY_RUN=1 ./serve-qfn.sh                    # inspect the resolved env + command without launching
 ```
 
@@ -135,7 +141,8 @@ reference (including which switches are exact vs slightly lossy).
 ### 1. Native `gfx906` i-quant MoE kernels (`IQ3_S`, `IQ2_S`, `IQ4_NL`, `Q2_0`)
 - **Grouped prefill GEMM tiles** (`gcn-q8-gemm.cu`): added `IQ3_S`, `IQ2_S`, `IQ4_NL`, and
   `Q2_0` to `gcn_kq4_gemm`, plus an opt-in `BN=16` tile for `IQ2_S` (`GGML_CUDA_GCN_KQ_MOE_IQ2S_BN16=1`,
-  fitting 4 blocks/CU instead of 3) and F16 in-place MoE down output directly into
+  fitting 4 blocks/CU instead of 3), fused `IQ2_S` gate/up (`GGML_CUDA_GCN_KQ_MOE_FUSE_GU=1`,
+  51 VGPRs, 0 spills), and F16 in-place MoE down output directly into
   `moe_weighted_reduction_f16in<10>` (`GGML_CUDA_GCN_MOE_OUT16=1`).
 - **Coalesced decode kernels** (`moe-vec.cu`, `moe-iq.cuh`): added `IQ3_S`, `IQ2_S`, `IQ4_NL`,
   and `Q2_0` to `moe_coal_iq`, and routed 1-2 token `IQ3_S`/`IQ2_S` decode off the flat grid.
@@ -163,9 +170,12 @@ reference (including which switches are exact vs slightly lossy).
   barriers when `conv_state_rows` is deferred and adds coalesced LDS staging (exact, 100%
   identical outputs); `GGML_GDN_DEC_NT=1` uses compact LDS + non-temporal rollback-state stores
   for `T=2..4` verify steps (exact, `0.000000` KLD).
-- **CPU verify sampling**: removed an unused ~3 MB `common_sampler_clone` per verify step in
-  `server-context.cpp` and added `LLAMA_FAST_SAMPLE=1` (chunked argmax / min-heap top-k,
-  bit-identical outputs), cutting verify sampling CPU time in half.
+- **CPU verify sampling & lossless rejection sampling**: removed an unused ~3 MB
+  `common_sampler_clone` per verify step in `server-context.cpp`, added `LLAMA_FAST_SAMPLE=1`
+  (chunked argmax / min-heap top-k, now active whenever reasoning-budget forcing is not
+  triggered, including Web UI `reasoning_control: true`), and added opt-in lossless
+  speculative rejection sampling (`LLAMA_SPEC_REJ_SAMPLE=1`) for `temp > 0`, raising Web UI
+  `temp=0.8` draft acceptance from `48.7%` to `56.3%` (`108.6 -> 122.0 t/s`).
 
 ### 4. Prefill graph fusions & PCIe Gen3 x4 P2P AllReduce
 - **Unlocked `-sm tensor` prefill fusions**: `GGML_META_GRAPH_OPT=1` forwards `graph_optimize`
@@ -182,8 +192,11 @@ reference (including which switches are exact vs slightly lossy).
   - `GGML_CUDA_HCP_AR_BF16=1`: BF16 wire for persistent decode P2P AllReduce (`23.9 -> 14.7 us`).
 - **Prefill GEMM improvements**: exact partial-K block skip, `GQ_B64` in `GQ_HALVES`, and
   `float4` `gcn_q8x_quantize4` in `gcn-q8-gemm.cu`; `GGML_CUDA_GCN_Q8_V4=1` routes `M >= 1024`
-  `Q8_0` prefill matmuls to `gcn_kq4_gemm<Q8_0>`; F32 split-K (`K >= 8192`) and single-row
-  BF16 tile fixes.
+  `Q8_0` prefill matmuls to `gcn_kq4_gemm<Q8_0>`; `GGML_CUDA_GCN_Q8_64=1` replaces the
+  112 B-spilling 128x64 `gcn_q8_gemm` with a zero-spill 64x64 tile (83 VGPRs, 3 blocks/CU,
+  exact fit on `M=320` HC down/up and shared-expert projections, `+44.5 t/s` pp2048); F32
+  split-K divisor fallback (`K=2560 -> ks=5` for the 512x2560 MoE router, `+17 t/s`) and
+  single-row BF16 tile fixes.
 
 ## Hardware & tuning notes
 

@@ -284,6 +284,7 @@ struct server_slot {
     common_speculative * spec;
 
     llama_tokens spec_draft;
+    std::vector<common_draft_dist> spec_draft_dists;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -3100,13 +3101,25 @@ private:
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
+                        static const bool rej_sample = [] { const char * e = getenv("LLAMA_SPEC_REJ_SAMPLE"); return e && atoi(e) != 0; }();
+                        const auto & sp = slot.task->params.sampling;
+                        const bool use_rej = rej_sample && sp.temp > 0.0f && sp.mirostat == 0 && sp.n_probs == 0 &&
+                            sp.grammar.empty();
+                        slot.spec_draft_dists.clear();
+
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
+                            /* .drafting     = */ true,
+                            /* .n_max        = */ n_draft_max,
+                            /* .pos0         = */ slot.prompt.tokens.pos_next(),
+                            /* .id_last      = */ slot.sampled,
+                            /* .prompt       = */ &slot.spec_prompt,
+                            /* .result       = */ &slot.spec_draft,
+                            /* .draft_temp   = */ use_rej ? sp.temp : 0.0f,
+                            /* .draft_top_k  = */ sp.top_k,
+                            /* .draft_top_p  = */ sp.top_p,
+                            /* .draft_min_p  = */ sp.min_p,
+                            /* .draft_seed   = */ sp.seed,
+                            /* .result_dists = */ use_rej ? &slot.spec_draft_dists : nullptr,
                         };
 
                         drafting.push_back(&slot);
@@ -4044,11 +4057,14 @@ private:
 
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
-                auto accepted = synth_probs.empty()
-                    ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft)
-                    : server_sample_and_accept_synth(
+                auto accepted = !synth_probs.empty()
+                    ? server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
-                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay)
+                    : (!slot.spec_draft_dists.empty() && !slot.spec_is_replay)
+                    ? common_sampler_sample_and_accept_n_rej(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft, slot.spec_draft_dists)
+                    : common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft);
+                slot.spec_draft_dists.clear();
                 slot.spec_i_batch.clear();
 
                 GGML_ASSERT(accepted.size() >= 1);

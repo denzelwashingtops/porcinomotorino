@@ -83,7 +83,16 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 //
 // returns at least 1 token, up to idxs.size()
 //
+// sparse draft distribution q(x) for lossless speculative rejection sampling
+struct common_draft_dist {
+    float q_selected = 0.0f;
+    std::vector<std::pair<llama_token, float>> probs; // sorted by token id
+};
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first = false);
+
+// lossless speculative rejection sampling (temp > 0); falls back to exact match per position when ineligible
+std::vector<llama_token> common_sampler_sample_and_accept_n_rej(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<common_draft_dist> & draft_dists, bool grammar_first = false);
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
