@@ -7519,15 +7519,22 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     // F16 in place (half the write and the read), then the reduction runs right away
     if (node->op == GGML_OP_MUL_MAT_ID && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
             !(node->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, i) == 1) {
-        static const bool no_f16 = [] { const char * e = getenv("GGML_MOE_DOWN_NO_F16"); return e && atoi(e) != 0; }();
+        static const bool no_f16    = [] { const char * e = getenv("GGML_MOE_DOWN_NO_F16"); return e && atoi(e) != 0; }();
+        static const bool gcn_out16 = [] { const char * e = getenv("GGML_CUDA_GCN_MOE_OUT16"); return e && atoi(e) != 0; }();
         ggml_cuda_moe_weighted_reduction_match match;
         const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
         if (!no_f16 && ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) && match.experts == node &&
-                ggml_is_contiguous(node) && node->ne[0] % 4 == 0 && (node->ne[1] == 8 || node->ne[1] == 10) &&
-                ggml_cuda_moe_f16_supported(cc, node->src[0], node->src[1], node->src[2], node)) {
+                ggml_is_contiguous(node) && node->ne[0] % 4 == 0 && (node->ne[1] == 8 || node->ne[1] == 10)) {
             const int output_idx = i + match.node_count;
-            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i + 1, match.node_count, &output_idx, 1)) {
+            if (ggml_cuda_moe_f16_supported(cc, node->src[0], node->src[1], node->src[2], node) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i + 1, match.node_count, &output_idx, 1)) {
                 ggml_cuda_moe_f16(*cuda_ctx, node->src[0], node->src[1], node->src[2], node, /*out16 =*/ true);
+                ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
+                return match.node_count;
+            }
+            if (gcn_out16 && ggml_cuda_gcn_kq_moe_supported(cc, node->src[0], node->src[1], node->src[2], node) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i + 1, match.node_count, &output_idx, 1)) {
+                ggml_cuda_gcn_kq_moe(*cuda_ctx, node->src[0], node->src[1], node->src[2], node, nullptr, INFINITY, /*out16 =*/ true);
                 ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
                 return match.node_count;
             }
@@ -9396,24 +9403,97 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     static const bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
+    static const bool topk_prefill_alloc = [] { const char * e = getenv("GGML_CUDA_TOPK_MOE_PREFILL"); return e && atoi(e) != 0; }();
+    static const int  shexp_gate_fuse    = [] { const char * e = getenv("GGML_CUDA_SHEXP_GATE_FUSE"); return e ? atoi(e) : 1; }();
     if (!disable_fusion) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
-            if (cgraph->nodes[i]->op != GGML_OP_MUL) {
-                continue;
+            if (cgraph->nodes[i]->op == GGML_OP_MUL) {
+                ggml_cuda_moe_weighted_reduction_match match;
+                if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
+                    if (match.expert_scale != nullptr) {
+                        params->add_alloc_dep(
+                            params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
+                    }
+                    i += match.node_count - 1;
+                    continue;
+                }
             }
 
-            ggml_cuda_moe_weighted_reduction_match match;
-            if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-                continue;
+            if (topk_prefill_alloc &&
+                    (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX) &&
+                    ggml_nrows(cgraph->nodes[i]) > TOPK_MOE_ROWS_PER_BLOCK) {
+                ggml_cuda_topk_moe_args args;
+                if (ggml_cuda_topk_moe_fusion(cgraph, i, args) && !args.delayed_softmax) {
+                    ggml_tensor * node = cgraph->nodes[i];
+                    const ggml_tensor * logits = node->src[0];
+                    const ggml_tensor * bias = nullptr;
+                    std::vector<ggml_op> ops;
+                    if (args.sigmoid) {
+                        ops.insert(ops.end(), { GGML_OP_UNARY });
+                    } else if (args.sqrt_softplus) {
+                        ops.insert(ops.end(), { GGML_OP_UNARY, GGML_OP_SQRT });
+                    } else {
+                        ops.insert(ops.end(), { GGML_OP_SOFT_MAX });
+                    }
+                    const int i_probs = i + (int) ops.size() - 1;
+                    int out_nodes[2];
+                    if (args.prob_bias) {
+                        bias = cgraph->nodes[i_probs + 2]->src[1];
+                        ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
+                        out_nodes[0] = i_probs + 4;
+                    } else {
+                        ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS });
+                        out_nodes[0] = i_probs + 3;
+                    }
+                    if (args.norm) {
+                        ops.insert(ops.end(), { GGML_OP_RESHAPE, GGML_OP_SUM_ROWS, GGML_OP_CLAMP, GGML_OP_DIV, GGML_OP_RESHAPE });
+                    }
+                    if (args.scale) {
+                        ops.insert(ops.end(), { GGML_OP_SCALE });
+                    }
+                    out_nodes[1] = i + (int) ops.size() - 1;
+                    ggml_tensor * ids     = cgraph->nodes[out_nodes[0]];
+                    ggml_tensor * weights = cgraph->nodes[out_nodes[1]];
+                    if (ggml_can_fuse_subgraph(cgraph, i, ops.size(), ops.data(), out_nodes, 2) &&
+                            ggml_cuda_should_use_topk_moe(node, logits, weights, ids)) {
+                        // keep logits alive until weights so prefill topk_moe outputs cannot alias logits
+                        if (logits->op != GGML_OP_NONE) {
+                            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(logits), weights);
+                        }
+                        if (bias && bias->op != GGML_OP_NONE) {
+                            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(bias), weights);
+                        }
+                        i += (int) ops.size() - 1;
+                        continue;
+                    }
+                }
             }
 
-            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
-            params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
-            if (match.expert_scale != nullptr) {
-                params->add_alloc_dep(
-                    params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
+            if (shexp_gate_fuse >= 2 && cgraph->nodes[i]->op == GGML_OP_MUL_MAT && i + 3 < cgraph->n_nodes &&
+                    cgraph->nodes[i]->src[0]->ne[1] == 1 &&
+                    cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+                    ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+                    cgraph->nodes[i + 2]->op == GGML_OP_MUL && cgraph->nodes[i + 3]->op == GGML_OP_ADD &&
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 3 })) {
+                ggml_tensor * mm  = cgraph->nodes[i];
+                ggml_tensor * sig = cgraph->nodes[i + 1];
+                ggml_tensor * mul = cgraph->nodes[i + 2];
+                ggml_tensor * add = cgraph->nodes[i + 3];
+                if (sig->src[0] == mm && (mul->src[0] == sig || mul->src[1] == sig) &&
+                        (add->src[0] == mul || add->src[1] == mul)) {
+                    ggml_tensor * x  = mm->src[1];
+                    ggml_tensor * sh = mul->src[0] == sig ? mul->src[1] : mul->src[0];
+                    if (x && x->op != GGML_OP_NONE) {
+                        params->add_alloc_dep(params->user_data, x, add);
+                    }
+                    if (sh && sh->op != GGML_OP_NONE) {
+                        params->add_alloc_dep(params->user_data, sh, add);
+                    }
+                    i += 3;
+                }
             }
-            i += match.node_count - 1;
         }
     }
 
@@ -9524,15 +9604,6 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
-#ifdef USE_CUDA_GRAPH
-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
-    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
-#else
-    const bool use_cuda_graph = false;
-    GGML_UNUSED(cuda_ctx);
-    GGML_UNUSED(cgraph);
-#endif
-
     static bool enable_graph_optimization = [] {
         const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
         return env != nullptr && atoi(env) == 1;
@@ -9541,6 +9612,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     if (!enable_graph_optimization) {
         return;
     }
+
+#ifdef USE_CUDA_GRAPH
+    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
+    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+#else
+    const bool use_cuda_graph = false;
+    GGML_UNUSED(cuda_ctx);
+    GGML_UNUSED(cgraph);
+#endif
 
     ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
     stream_context.reset();

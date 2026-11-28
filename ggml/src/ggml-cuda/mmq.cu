@@ -180,6 +180,11 @@ void ggml_cuda_mul_mat_q(
     const size_t y_block_size       = use_native_fp4 ? sizeof(block_fp4_mmq) : sizeof(block_q8_1_mmq);
     const size_t y_values_per_block = use_native_fp4 ? QK_FP4_MMQ            : QK8_1_MMQ;
 
+    static const int q8_v4 = [] { const char * e = getenv("GGML_CUDA_GCN_Q8_V4"); return e ? atoi(e) : 0; }();
+    if (!ids && q8_v4 && src0->type == GGML_TYPE_Q8_0 && (q8_v4 >= 2 || src0->ne[1] >= 1024) &&
+            ggml_cuda_gcn_kq_gemm(ctx, src0, src1, dst)) {
+        return;
+    }
     if (!ids && ggml_cuda_gcn_q8_gemm(ctx, src0, src1, dst)) {
         return;
     }

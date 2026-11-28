@@ -374,6 +374,156 @@ static __global__ void ggml_cuda_ar_p2p_kernel(
     }
 }
 
+// Block-wise INT8 P2P wire for large F32 prefill reductions (GGML_CUDA_AR_P2P_INT8=1: blk 32, =2: blk 16):
+// 256 elements pack into one 16-byte-aligned packet (FP16 scales + 256 int8), cutting PCIe bytes by 44-47% vs BF16.
+template <int BLK>
+struct alignas(16) ggml_cuda_ar_q8_pkt {
+    half   d[256 / BLK];
+    int8_t qs[256];
+};
+static_assert(sizeof(ggml_cuda_ar_q8_pkt<32>) == 272, "unexpected q8 blk-32 packet size");
+static_assert(sizeof(ggml_cuda_ar_q8_pkt<16>) == 288, "unexpected q8 blk-16 packet size");
+
+static __device__ __forceinline__ float4 ggml_cuda_ar_q8_unpack4(uint32_t m, float dm, uint32_t p, float dp) {
+    const int8_t m0 = (int8_t) (m & 0xFFu),         p0 = (int8_t) (p & 0xFFu);
+    const int8_t m1 = (int8_t) ((m >> 8) & 0xFFu),  p1 = (int8_t) ((p >> 8) & 0xFFu);
+    const int8_t m2 = (int8_t) ((m >> 16) & 0xFFu), p2 = (int8_t) ((p >> 16) & 0xFFu);
+    const int8_t m3 = (int8_t) ((m >> 24) & 0xFFu), p3 = (int8_t) ((p >> 24) & 0xFFu);
+    return make_float4(
+        (float) m0 * dm + (float) p0 * dp,
+        (float) m1 * dm + (float) p1 * dp,
+        (float) m2 * dm + (float) p2 * dp,
+        (float) m3 * dm + (float) p3 * dp);
+}
+
+template <int BLK>
+static __global__ void __launch_bounds__(256) ggml_cuda_ar_p2p_q8_kernel(
+        float        *              data,
+        char         * __restrict__ inbox_mine_raw,
+        const char   * __restrict__ inbox_peer_raw,
+        int                         count,
+        int          *              flag_peer,
+        const int    *              flag_mine,
+        int                         token) {
+    static_assert(BLK == 16 || BLK == 32, "BLK must be 16 or 32");
+    using pkt_t = ggml_cuda_ar_q8_pkt<BLK>;
+    constexpr int ARRIVAL_INTS  = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+    constexpr int PKTS_PER_STEP = 16;
+    constexpr int U4_PER_PKT    = sizeof(pkt_t) / sizeof(uint4); // 17 (BLK=32) or 18 (BLK=16)
+    constexpr int LANES_PER_BLK = BLK / 4; // 8 (BLK=32) or 4 (BLK=16)
+
+    const int tid    = threadIdx.x;
+    const int bid    = blockIdx.x;
+    const int n_pkts = count / 256;
+    const int tail   = n_pkts * 256;
+
+    auto * inbox_mine = reinterpret_cast<pkt_t *>(inbox_mine_raw);
+    auto * inbox_peer = reinterpret_cast<const pkt_t *>(inbox_peer_raw);
+
+    __shared__ pkt_t s_mine[PKTS_PER_STEP];
+    __shared__ pkt_t s_peer[PKTS_PER_STEP];
+
+    // Phase 1: quantize 256-elem packets in LDS (4 packets per sub-step) and burst-store uint4 to local inbox.
+    const int lane_w = tid & 63;
+    const int lane_b = lane_w & (LANES_PER_BLK - 1);
+    const int blk_i  = lane_w / LANES_PER_BLK;
+    const int w4     = tid >> 6; // 0..3
+    for (int p_base = bid * PKTS_PER_STEP; p_base < n_pkts; p_base += gridDim.x * PKTS_PER_STEP) {
+        const int np = min(PKTS_PER_STEP, n_pkts - p_base);
+        for (int sub = 0; sub < PKTS_PER_STEP; sub += 4) {
+            const int lp = sub + w4;
+            if (lp < np) {
+                const float4 v = ((const float4 *) (data + (p_base + lp) * 256))[lane_w];
+                float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                amax = fmaxf(amax, __shfl_xor(amax, 1));
+                amax = fmaxf(amax, __shfl_xor(amax, 2));
+                if constexpr (BLK == 32) {
+                    amax = fmaxf(amax, __shfl_xor(amax, 4));
+                }
+                const half  d_h = __float2half(fminf(amax * (1.0f / 127.0f), 65504.0f));
+                const float d   = __half2float(d_h);
+                const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+                const int q0 = max(-127, min(127, __float2int_rn(v.x * inv)));
+                const int q1 = max(-127, min(127, __float2int_rn(v.y * inv)));
+                const int q2 = max(-127, min(127, __float2int_rn(v.z * inv)));
+                const int q3 = max(-127, min(127, __float2int_rn(v.w * inv)));
+                const uint32_t pq =
+                    ((uint32_t) (uint8_t) q0) |
+                    ((uint32_t) (uint8_t) q1 << 8) |
+                    ((uint32_t) (uint8_t) q2 << 16) |
+                    ((uint32_t) (uint8_t) q3 << 24);
+                ((uint32_t *) s_mine[lp].qs)[lane_w] = pq;
+                if (lane_b == 0) {
+                    s_mine[lp].d[blk_i] = d_h;
+                }
+            }
+        }
+        __syncthreads();
+        const int n_u4 = np * U4_PER_PKT;
+        uint4       * dst4 = reinterpret_cast<uint4 *>(inbox_mine + p_base);
+        const uint4 * src4 = reinterpret_cast<const uint4 *>(s_mine);
+        for (int u = tid; u < n_u4; u += 256) {
+            dst4[u] = src4[u];
+        }
+        __syncthreads();
+    }
+    if (bid == 0 && tid < count - tail) {
+        nv_bfloat16 * tail_mine = reinterpret_cast<nv_bfloat16 *>(inbox_mine + n_pkts);
+        tail_mine[tid] = ggml_cuda_cast<nv_bfloat16>(data[tail + tid]);
+    }
+
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        ggml_cuda_ar_signal_set(flag_peer + bid*ARRIVAL_INTS, token);
+        __threadfence_system();
+        while (ggml_cuda_ar_signal_get(flag_mine + bid*ARRIVAL_INTS) - token < 0) {
+#ifdef GGML_USE_HIP
+            __builtin_amdgcn_s_sleep(1);
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+            __nanosleep(50);
+#endif
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+
+    // Phase 3: pull peer packets over PCIe in 16-byte bursts, add with local packets in LDS, write F32.
+    const int pkt = tid >> 4; // 0..15
+    const int q16 = tid & 15; // 0..15 (16 int8s = 4 float4s per thread)
+    const int blk = BLK == 16 ? q16 : (q16 >> 1);
+    for (int p_base = bid * PKTS_PER_STEP; p_base < n_pkts; p_base += gridDim.x * PKTS_PER_STEP) {
+        const int np   = min(PKTS_PER_STEP, n_pkts - p_base);
+        const int n_u4 = np * U4_PER_PKT;
+        uint4       * sm4 = reinterpret_cast<uint4 *>(s_mine);
+        uint4       * sp4 = reinterpret_cast<uint4 *>(s_peer);
+        const uint4 * gm4 = reinterpret_cast<const uint4 *>(inbox_mine + p_base);
+        const uint4 * gp4 = reinterpret_cast<const uint4 *>(inbox_peer + p_base);
+        for (int u = tid; u < n_u4; u += 256) {
+            sp4[u] = gp4[u];
+            sm4[u] = gm4[u];
+        }
+        __syncthreads();
+        if (pkt < np) {
+            const float dm = __half2float(s_mine[pkt].d[blk]);
+            const float dp = __half2float(s_peer[pkt].d[blk]);
+            const uint4 qm = reinterpret_cast<const uint4 *>(s_mine[pkt].qs)[q16];
+            const uint4 qp = reinterpret_cast<const uint4 *>(s_peer[pkt].qs)[q16];
+            float4 * out4  = reinterpret_cast<float4 *>(data + (p_base + pkt) * 256 + q16 * 16);
+            out4[0] = ggml_cuda_ar_q8_unpack4(qm.x, dm, qp.x, dp);
+            out4[1] = ggml_cuda_ar_q8_unpack4(qm.y, dm, qp.y, dp);
+            out4[2] = ggml_cuda_ar_q8_unpack4(qm.z, dm, qp.z, dp);
+            out4[3] = ggml_cuda_ar_q8_unpack4(qm.w, dm, qp.w, dp);
+        }
+        __syncthreads();
+    }
+    if (bid == 0 && tid < count - tail) {
+        const nv_bfloat16 * tail_peer = reinterpret_cast<const nv_bfloat16 *>(inbox_peer + n_pkts);
+        const nv_bfloat16 d_low = ggml_cuda_cast<nv_bfloat16>(data[tail + tid]);
+        data[tail + tid] = ggml_cuda_cast<float>(d_low) + ggml_cuda_cast<float>(tail_peer[tid]);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pipeline structure
 // ---------------------------------------------------------------------------
@@ -1089,16 +1239,23 @@ bool ggml_cuda_ar_allreduce(
         static const uint64_t p2p_small = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_SMALL_BLOCKS", 16);
         static const uint64_t p2p_large = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_LARGE_BLOCKS", 64);
         static const bool     p2p_pull  = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_PULL", 0) != 0;
+        static const uint64_t p2p_int8  = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_INT8", 0);
+        static const bool     p2p_pull_blocks_set = getenv("GGML_CUDA_AR_P2P_PULL_BLOCKS") != nullptr;
         static const uint64_t p2p_pull_blocks = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_PULL_BLOCKS", 16);
         const size_t half_bytes      = p->p2p_bytes / 2;
         const size_t max_piece_elems = half_bytes / type_size;
         const size_t input_type_size = ggml_type_size(input_type);
+        const size_t q8_pkt_bytes    = p2p_int8 >= 2 ? sizeof(ggml_cuda_ar_q8_pkt<16>) : sizeof(ggml_cuda_ar_q8_pkt<32>);
         for (int64_t start = 0; start < ne; start += (int64_t) max_piece_elems) {
             const size_t piece = std::min<size_t>(max_piece_elems, (size_t) (ne - start));
             const bool large = piece*type_size > 128*1024;
             const bool pull  = p2p_pull && large; // small tensors are latency bound: one crossing with the push
+            const bool q8    = p2p_int8 != 0 && pull && use_bf16 && input_type == GGML_TYPE_F32 &&
+                (((uintptr_t) tensors[0]->data | (uintptr_t) tensors[1]->data) & 15) == 0 && (start & 3) == 0 &&
+                ((piece / 256) * q8_pkt_bytes + 512) <= half_bytes;
+            const uint64_t pull_b = q8 && !p2p_pull_blocks_set ? 32 : p2p_pull_blocks;
             const int blocks = (int) std::max<uint64_t>(1, std::min<uint64_t>(GGML_CUDA_AR_WIDE_MAX_BLOCKS,
-                pull ? p2p_pull_blocks : large ? p2p_large : p2p_small));
+                pull ? pull_b : large ? p2p_large : p2p_small));
             const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
             const size_t half_off = (size_t) (token & 1) * half_bytes;
             for (int i = 0; i < n; ++i) {
@@ -1116,7 +1273,21 @@ bool ggml_cuda_ar_allreduce(
                     reinterpret_cast<T_wire *>(p->p2p_inbox[pull ? i : peer] + half_off), \
                     reinterpret_cast<const T_wire *>(p->p2p_inbox[pull ? peer : i] + half_off), \
                     (int) piece, p->p2p_flag[peer], p->p2p_flag[i], token)
-                if (use_bf16) {
+                if (q8) {
+                    if (p2p_int8 >= 2) {
+                        ggml_cuda_ar_p2p_q8_kernel<16><<<blocks, 256, 0, stream>>>(
+                            reinterpret_cast<float *>(data),
+                            p->p2p_inbox[i] + half_off,
+                            p->p2p_inbox[peer] + half_off,
+                            (int) piece, p->p2p_flag[peer], p->p2p_flag[i], token);
+                    } else {
+                        ggml_cuda_ar_p2p_q8_kernel<32><<<blocks, 256, 0, stream>>>(
+                            reinterpret_cast<float *>(data),
+                            p->p2p_inbox[i] + half_off,
+                            p->p2p_inbox[peer] + half_off,
+                            (int) piece, p->p2p_flag[peer], p->p2p_flag[i], token);
+                    }
+                } else if (use_bf16) {
                     LAUNCH_AR_P2P(float, nv_bfloat16);
                 } else {
                     switch (input_type) {

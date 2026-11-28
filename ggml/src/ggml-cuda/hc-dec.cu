@@ -352,8 +352,19 @@ static __global__ void __launch_bounds__(256) shexp_gate_add(
         dot += red[i];
     }
     const float g = 1.0f / (1.0f + expf(-dot));
-    for (int e = tid; e < E; e += 256) {
-        out[t*s_out + e] = moe[t*s_moe + e] + shexp[t*s_sh + e]*g;
+    if (E % 4 == 0 && (s_out & 3) == 0 && (s_moe & 3) == 0 && (s_sh & 3) == 0 &&
+            (((uintptr_t) out | (uintptr_t) moe | (uintptr_t) shexp) & 15) == 0) {
+        float4 *       op = (float4 *) (out + t*s_out);
+        const float4 * mp = (const float4 *) (moe + t*s_moe);
+        const float4 * sp = (const float4 *) (shexp + t*s_sh);
+        for (int e = tid; e < E/4; e += 256) {
+            const float4 m = mp[e], s = sp[e];
+            op[e] = make_float4(m.x + s.x*g, m.y + s.y*g, m.z + s.z*g, m.w + s.w*g);
+        }
+    } else {
+        for (int e = tid; e < E; e += 256) {
+            out[t*s_out + e] = moe[t*s_moe + e] + shexp[t*s_sh + e]*g;
+        }
     }
 }
 
@@ -375,13 +386,13 @@ bool ggml_cuda_shexp_gate_add_supported(const ggml_tensor * mm, const ggml_tenso
     const ggml_tensor * sh  = mul->src[0] == sig ? mul->src[1] : mul->src[0];
     const ggml_tensor * moe = add->src[0] == mul ? add->src[1] : add->src[0];
     const int64_t K = wg->ne[0], E = sh->ne[0], N = x->ne[1];
+    const int64_t max_n = enabled >= 2 ? 2048 : 8;
     // same-index elementwise tail (out may replace moe/shexp exactly); the dot inputs may not be overwritten
     // by another token's block
     const auto same_or_disjoint = [](const ggml_tensor * o, const ggml_tensor * in) {
         return !shexp_overlap(o, in) || (o->data == in->data && o->nb[1] == in->nb[1]);
     };
-    // decode / verify only: at prefill the launches do not matter and the unfused path keeps prefill bit-identical
-    return N <= 8 && wg->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && sh->type == GGML_TYPE_F32 && moe->type == GGML_TYPE_F32 &&
+    return N <= max_n && wg->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && sh->type == GGML_TYPE_F32 && moe->type == GGML_TYPE_F32 &&
         add->type == GGML_TYPE_F32 && wg->ne[1] == 1 && ggml_is_contiguous(wg) && K % 4 == 0 &&
         x->ne[0] == K && x->nb[0] == sizeof(float) && x->nb[1] % 16 == 0 && ((uintptr_t) x->data) % 16 == 0 &&
         ((uintptr_t) wg->data) % 16 == 0 && x->ne[2] == 1 && x->ne[3] == 1 &&

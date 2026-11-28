@@ -85,7 +85,7 @@ static __global__ void gcn_q8_gemm(const char * __restrict__ w, const block_q8_1
         const int M, const int N, const int K, const int64_t stride_row_w, const int64_t s1_dst,
         const int kb_per_split, const int64_t split_stride, const gcn_q8_mix_args mix = {}) {
 #ifndef GQ_B64
-#define GQ_B64 0
+#define GQ_B64 1
 #endif
     // GQ_B64: 8-byte LDS reads (A rows padded to 10 dwords, 16 row groups -> 16 distinct even banks; B unpadded,
     // only 4 distinct columns per wave read)
@@ -208,8 +208,12 @@ static __global__ void gcn_q8_gemm(const char * __restrict__ w, const block_q8_1
 #ifndef GQ_KB_UNROLL
 #define GQ_KB_UNROLL 1
 #endif
+        const int kb_lim = min(GQ_KB, nkb - step*GQ_KB);
 #pragma unroll GQ_KB_UNROLL
         for (int kb = 0; kb < GQ_KB; ++kb) {
+            if (kb >= kb_lim) {
+                break;
+            }
 #ifndef GQ_HALVES
 #define GQ_HALVES 1
 #endif
@@ -230,6 +234,28 @@ static __global__ void gcn_q8_gemm(const char * __restrict__ w, const block_q8_1
                         s[i][j] = 0;
                     }
                 }
+                if constexpr (GQ_B64) {
+#pragma unroll
+                    for (int k2 = 0; k2 < 4; ++k2) {
+                        int2 a[4], b[4];
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            a[i] = *(const int2 *) &aq[kb][rg + 16*(4*h + i)][2*k2];
+                        }
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            b[j] = *(const int2 *) &bq[kb][cg + 16*j][2*k2];
+                        }
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                s[i][j] = ggml_cuda_dp4a(a[i].x, b[j].x, s[i][j]);
+                                s[i][j] = ggml_cuda_dp4a(a[i].y, b[j].y, s[i][j]);
+                            }
+                        }
+                    }
+                } else {
 #pragma unroll
                 for (int kk = 0; kk < 8; ++kk) {
                     int a[4], b[4];
@@ -248,6 +274,7 @@ static __global__ void gcn_q8_gemm(const char * __restrict__ w, const block_q8_1
                             s[i][j] = ggml_cuda_dp4a(a[i], b[j], s[i][j]);
                         }
                     }
+                }
                 }
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
@@ -1308,6 +1335,40 @@ static __global__ void gcn_q8x_quantize(const float * __restrict__ x, int8_t * _
     }
 }
 
+// 4 consecutive values per lane (float4 load, char4 store), 8 lanes per 32-value sub-block
+static __global__ void gcn_q8x_quantize4(const float * __restrict__ x, int8_t * __restrict__ qs, float2 * __restrict__ dsf,
+        const int64_t K, const int64_t s_col, const int64_t s_batch = 0) {
+    x   += blockIdx.z*s_batch;
+    qs  += (int64_t) blockIdx.z*gridDim.y*K;
+    dsf += (int64_t) blockIdx.z*gridDim.y*(K/32);
+    const int64_t col = blockIdx.y;
+    const int64_t i0  = 4*((int64_t) blockDim.x*blockIdx.x + threadIdx.x);
+    if (i0 >= K) {
+        return;
+    }
+    const float4 v = *(const float4 *) (x + col*s_col + i0);
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int off = 1; off < 8; off *= 2) {
+        amax = fmaxf(amax, __shfl_xor(amax, off, 64));
+    }
+    const float d  = amax / 127.0f;
+    const float id = amax == 0.0f ? 0.0f : 127.0f / amax;
+    const int q0 = (int) roundf(v.x*id), q1 = (int) roundf(v.y*id);
+    const int q2 = (int) roundf(v.z*id), q3 = (int) roundf(v.w*id);
+    *(uint32_t *) (qs + col*K + i0) =
+        (uint32_t) (q0 & 0xFF) | ((uint32_t) (q1 & 0xFF) << 8) |
+        ((uint32_t) (q2 & 0xFF) << 16) | ((uint32_t) (q3 & 0xFF) << 24);
+    int s = (q0 + q1) + (q2 + q3);
+#pragma unroll
+    for (int off = 1; off < 8; off *= 2) {
+        s += __shfl_xor(s, off, 64);
+    }
+    if ((threadIdx.x & 7) == 0) {
+        dsf[col*(K/32) + i0/32] = make_float2(d, d*(float) s);
+    }
+}
+
 // i-quant signs (7-bit index, the 8th sign the parity) -> per byte 0/1 (lsb) for values 0..3 (x) and 4..7 (y): the nibble
 // times 0x00204081 puts bit k at bit 8k (the four shifted copies do not overlap). GKQ_IQ_SREG=1: the v4 tiles expand
 // the signs in registers instead of an LDS table (less LDS: iq3_xxs then fits four blocks per CU)
@@ -1354,10 +1415,9 @@ static __device__ __forceinline__ int g4_swz(const int r, const int d) {
 #ifndef GKQ4_MOE32_MINB
 #define GKQ4_MOE32_MINB 4
 #endif
-// BN: tokens per tile (MOE only: 32 for ~16-32 tokens per expert, the activation tile then loaded by the first two waves)
-// iq2_s: one block per CU less, its grid needs 2 KiB of LDS even as 2-bit codes
+// BN: tokens per tile (MOE only: 16 or 32 for few tokens per expert; at BN=16 LDS <= 15 KiB so even iq2_s fits 4 blocks/CU)
 template <ggml_type T, bool MOE = false, int BN = G3_BN>
-__launch_bounds__(GQ_NT, ((MOE && BN == 32) ? GKQ4_MOE32_MINB : G3_MINB) - (T == GGML_TYPE_IQ2_S ? 1 : 0))
+__launch_bounds__(GQ_NT, (MOE && BN == 16) ? GKQ4_MOE32_MINB : (((MOE && BN == 32) ? GKQ4_MOE32_MINB : G3_MINB) - (T == GGML_TYPE_IQ2_S ? 1 : 0)))
 static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * __restrict__ yq, const float2 * __restrict__ ydf,
         float * __restrict__ dst, const int M, const int N, const int K, const int64_t stride_row_w, const int64_t s1_dst,
         const int sb_per_split, const int64_t split_stride, const int nsplit, const int64_t sw_batch, const int64_t sd_batch,
@@ -1397,7 +1457,7 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
     // rowf = (half2 (d, dmin) bits, (m0, m1) int16 pair), colf = (d_act, (sum q_act of values 0..15, 16..31) int16 pair)
     constexpr bool IS_Q2K  = T == GGML_TYPE_Q2_K;
     __shared__ __align__(16) int    aq[GQ_KB][G3_BM][8];   // swizzled (g4_swz)
-    static_assert(BN == G3_BN || (MOE && BN == 32), "token tile: 64, or 32 for MOE");
+    static_assert(BN == G3_BN || (MOE && (BN == 32 || BN == 16)), "token tile: 64, or 16/32 for MOE");
     constexpr int NJ = BN/16; // token columns per thread
     constexpr bool B_ALL = 4*BN == GQ_NT; // every thread loads activations (else the first 4*BN)
     __shared__ __align__(16) int    bq[GQ_KB][BN][8];
@@ -1973,12 +2033,23 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
             if (c >= moe_ncols) {
                 continue;
             }
+            if (glu_epi == 2) {
+                half * o16 = (half *) dst + (int64_t) moe_dst[moe_p0 + c]*s1_dst;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int row = row0 + rg + 16*i;
+                    if (row < M) {
+                        o16[row] = __float2half(acc[i][j]);
+                    }
+                }
+                continue;
+            }
             float * o = dst + (int64_t) moe_dst[moe_p0 + c]*s1_dst;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int row = row0 + rg + 16*i;
                 if (row < M) {
-                    if (glu_epi) {
+                    if (glu_epi == 1) {
                         // silu(min(g, limit)) * clamp(u, -limit, limit) (INFINITY: plain SwiGLU)
                         const float g = fminf(o[row], glu_limit);
                         const float u = fmaxf(fminf(acc[i][j], glu_limit), -glu_limit);
@@ -2065,8 +2136,13 @@ bool ggml_cuda_gcn_kq_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     if (v4) {
         yq.alloc(nbatch*N*K);
         yf.alloc(nbatch*N*(K/32));
-        gcn_q8x_quantize<<<dim3((K/128 + 3)/4, N, nbatch), 256, 0, stream>>>((const float *) src1->data, yq.get(), yf.get(), K,
-            src1->nb[1]/sizeof(float), src1->nb[2]/sizeof(float));
+        if (src1->nb[1] % 16 == 0 && ((uintptr_t) src1->data) % 16 == 0 && (nbatch == 1 || src1->nb[2] % 16 == 0)) {
+            gcn_q8x_quantize4<<<dim3((K + 1023)/1024, N, nbatch), 256, 0, stream>>>((const float *) src1->data, yq.get(), yf.get(), K,
+                src1->nb[1]/sizeof(float), src1->nb[2]/sizeof(float));
+        } else {
+            gcn_q8x_quantize<<<dim3((K/128 + 3)/4, N, nbatch), 256, 0, stream>>>((const float *) src1->data, yq.get(), yf.get(), K,
+                src1->nb[1]/sizeof(float), src1->nb[2]/sizeof(float));
+        }
     } else if (v3) {
         yq.alloc(N*K);
         ym.alloc(N*(K/128));
@@ -2354,7 +2430,8 @@ bool ggml_cuda_gcn_kq_moe_supported(int cc, const ggml_tensor * src0, const ggml
 }
 
 void ggml_cuda_gcn_kq_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-                          const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * up_src0, const float glu_limit) {
+                          const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * up_src0, const float glu_limit,
+                          const bool out16) {
     cudaStream_t stream = ctx.stream();
     const int64_t K = src0->ne[0], M = src0->ne[1], n_exp = src0->ne[2];
     const int64_t ne11 = src1->ne[1], n_tokens = src1->ne[2], n_used = ids->ne[0];
@@ -2370,14 +2447,20 @@ void ggml_cuda_gcn_kq_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     // every src1 row once (gate/up: one per token; down: one per token slot), in natural order
     ggml_cuda_pool_alloc<int8_t> yq(ctx.pool(), n_rows*K);
     ggml_cuda_pool_alloc<float2> yf(ctx.pool(), n_rows*(K/32));
-    gcn_q8x_quantize<<<dim3((K/128 + 3)/4, n_rows, 1), 256, 0, stream>>>((const float *) src1->data, yq.get(), yf.get(), K,
-        src1->nb[1]/sizeof(float), 0);
+    if (src1->nb[1] % 16 == 0 && ((uintptr_t) src1->data) % 16 == 0) {
+        gcn_q8x_quantize4<<<dim3((K + 1023)/1024, n_rows, 1), 256, 0, stream>>>((const float *) src1->data, yq.get(), yf.get(), K,
+            src1->nb[1]/sizeof(float), 0);
+    } else {
+        gcn_q8x_quantize<<<dim3((K/128 + 3)/4, n_rows, 1), 256, 0, stream>>>((const float *) src1->data, yq.get(), yf.get(), K,
+            src1->nb[1]/sizeof(float), 0);
+    }
 
-    // tile width: 32 tokens unless the average expert gets > 64 (GGML_CUDA_GCN_KQ_MOE_BN=32/64 forces one): at ub 1024
-    // (~28 tokens per expert) 32-wide tiles run 13.7 TFLOPS on q4_K vs 9.1, at ub 2048 16.3 vs 15.8
-    static const int bn_env = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_BN"); return e ? atoi(e) : 0; }();
+    // tile width: 32/64 tokens (GGML_CUDA_GCN_KQ_MOE_IQ2S_BN16=1 picks 16 for iq2_s to fit 4 blocks/CU)
+    static const int  bn_env    = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_BN"); return e ? atoi(e) : 0; }();
+    static const bool iq2s_bn16 = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_IQ2S_BN16"); return e && atoi(e) != 0; }();
     const int64_t avg = (n_slots + n_exp - 1)/n_exp;
-    const int bn = bn_env == 32 || bn_env == 64 ? bn_env : (avg <= 64 ? 32 : 64);
+    const bool use_iq2s_16 = src0->type == GGML_TYPE_IQ2_S && (bn_env == 16 || (bn_env == 0 && iq2s_bn16 && avg <= 16));
+    const int bn = use_iq2s_16 ? 16 : (bn_env == 32 || bn_env == 64 ? bn_env : (avg <= 64 ? 32 : 64));
     const int max_tiles = (int) (n_slots/bn + n_exp);
     ggml_cuda_pool_alloc<int2>    tiles(ctx.pool(), max_tiles);
     ggml_cuda_pool_alloc<int32_t> n_tiles(ctx.pool(), 1);
@@ -2397,7 +2480,9 @@ void ggml_cuda_gcn_kq_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             case GGML_TYPE_IQ2_XXS: GKQ4M_BN(GGML_TYPE_IQ2_XXS); break;
             case GGML_TYPE_IQ3_XXS: GKQ4M_BN(GGML_TYPE_IQ3_XXS); break;
             case GGML_TYPE_IQ3_S:   GKQ4M_BN(GGML_TYPE_IQ3_S);   break;
-            case GGML_TYPE_IQ2_S:   GKQ4M_BN(GGML_TYPE_IQ2_S);   break;
+            case GGML_TYPE_IQ2_S:
+                if (bn == 16) { GKQ4M_LAUNCH(GGML_TYPE_IQ2_S, 16); } else { GKQ4M_BN(GGML_TYPE_IQ2_S); }
+                break;
             case GGML_TYPE_IQ4_XS:  GKQ4M_BN(GGML_TYPE_IQ4_XS);  break;
             case GGML_TYPE_IQ4_NL:  GKQ4M_BN(GGML_TYPE_IQ4_NL);  break;
             case GGML_TYPE_Q2_0:    GKQ4M_BN(GGML_TYPE_Q2_0);    break;
@@ -2407,9 +2492,14 @@ void ggml_cuda_gcn_kq_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 #undef GKQ4M_BN
 #undef GKQ4M_LAUNCH
     };
-    launch(src0, 0);
-    if (up_src0) {
-        launch(up_src0, 1);
+    if (out16 && up_src0 == nullptr) {
+        launch(src0, 2);
+        ctx.f16_inplace.push_back({dst, 0});
+    } else {
+        launch(src0, 0);
+        if (up_src0) {
+            launch(up_src0, 1);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

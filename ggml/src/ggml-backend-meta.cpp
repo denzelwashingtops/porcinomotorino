@@ -2922,6 +2922,17 @@ static bool ggml_backend_meta_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     return true;
 }
 
+static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
+    static const bool enabled = [] { const char * e = getenv("GGML_META_GRAPH_OPT"); return e && atoi(e) != 0; }();
+    if (!enabled || ggml_backend_meta_n_backends(backend) == 0) {
+        return;
+    }
+    ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, 0);
+    if (simple_backend->iface.graph_optimize != nullptr) {
+        simple_backend->iface.graph_optimize(simple_backend, cgraph, params);
+    }
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -2938,7 +2949,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ ggml_backend_meta_event_record,
     /* .event_wait              = */ ggml_backend_meta_event_wait,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

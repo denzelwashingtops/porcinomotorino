@@ -19,4 +19,4 @@ bool ggml_cuda_gcn_kq_moe_supported(int cc, const ggml_tensor * src0, const ggml
                                     const ggml_tensor * dst);
 void ggml_cuda_gcn_kq_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                           const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * up_src0 = nullptr,
-                          float glu_limit = INFINITY);
+                          float glu_limit = INFINITY, bool out16 = false);
