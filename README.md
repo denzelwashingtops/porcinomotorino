@@ -39,17 +39,16 @@ Measured on 4x AMD Instinct MI50 32 GB (`gfx906`), `LLAMA_TP_GROUP=2` (two TP2 p
 PCIe Gen4 slot bifurcated through a **PCIe Gen3 x4 riser** (~8.9 GB/s aggregate two-pair P2P),
 with `Qwen3.8-Flash-Next` `IQ3_S` (78.09 GiB, 512 experts, top-10) + `MTP Q8_0` + `mmproj BF16`:
 
-| Benchmark | Stock Castagna Veloce (`main`, switches off) | Porcino Motorino (`serve-qfn.sh` switches) | Gain |
+| Benchmark | Castagna Veloce | Porcino Motorino | Gain |
 | --- | ---: | ---: | ---: |
-| `llama-bench` plain decode (`tg128`, `-ub 320`) | 42.5 tok/s | **91.0 tok/s** | **2.14x (+114%)** |
-| `llama-bench` prefill (`pp2048`, `-ub 320`, default split) | 1,256.6 tok/s | **1,571.3 tok/s** | **+25.0%** |
-| `llama-bench` prefill (`pp2048`, `-ub 320`, `split 21,27`) | 1,256.6 tok/s | **1,601.3 tok/s** | **+27.4%** |
-| `llama-bench` prefill (`pp2048`, `-ub 512`, `split 21,27`, `INT8=1`, `Q8_V4=2`) | - | **1,655.8 tok/s** | **+31.8%** |
-| `llama-server` MTP decode (8 prompts, `-c 262144` + vision) | ~95.0 tok/s* (`31.6 ms/step`) | **138.6-140.3 tok/s** (`22.4 ms/step`) | **+47.7% (-29% step)** |
-| `llama-server` MTP prompt (8 prompts, `-c 262144` + vision) | 912 tok/s** | **1,001 tok/s** (`989 tok/s` on 2,930-tok prompt) | **+9.8%** |
+| Plain decode (`tg128`, `-ub 320`) | 42.5 t/s | **91.0 t/s** | **2.14x (+114%)** |
+| MTP decode (server, `-c 262144`) | ~95.0 t/s* | **138.6-140.3 t/s** | **+47.7%** (`22.4 ms/step`) |
+| Prefill (`pp2048`, `-ub 320`) | 1,256.6 t/s | **1,571.3 t/s** | **+25.0%** |
+| Prefill (`pp2048`, `-ub 320`, `21,27`) | 1,256.6 t/s | **1,601.3 t/s** | **+27.4%** |
+| Prefill (`pp2048`, `-ub 512`, `21,27`) | - | **1,655.8 t/s** | **+31.8%** |
+| MTP prompt (server, `-c 262144`) | 912 t/s** | **1,001 t/s** | **+9.8%** |
 
-\* Baseline MTP server rate after initial i-quant decode/load switches (`0398ae176`); stock `main` without them runs plain decode at 42.5 tok/s.
-\*\* Server prompt rate before the prefill optimization passes (`236266145`).
+\* After initial i-quant load switches (`0398ae176`, `31.6 ms/step`). \*\* Before prefill passes (`236266145`). `-ub 512` row uses `INT8=1`, `Q8_V4=2`.
 
 Quality (`llama-perplexity` KLD vs `236266145` baseline, 12 chunks `-b 512`):
 - Prefill with block-16 `INT8` P2P (`GGML_CUDA_AR_P2P_INT8=2`, default in `serve-qfn.sh`):
